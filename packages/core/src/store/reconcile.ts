@@ -37,7 +37,7 @@ export interface ReconcileSpec {
 }
 
 /** Each reconciler function maps to its spec. Keys are the reconciler functions themselves. */
-const SPECS: WeakMap<object, ReconcileSpec> = new WeakMap();
+const SPECS: WeakMap<object, ReconcileSpec> = /* @__PURE__ */ new WeakMap();
 
 /**
  * Looks up the spec of a reconciler created by {@link reconcile}. Not re-exported by any entry: the
@@ -195,30 +195,27 @@ function mergeArray(
     if (identity !== undefined && !byIdentity.has(identity)) byIdentity.set(identity, index);
   }
 
-  const used: boolean[] = new Array<boolean>(original.length).fill(false);
-  const matches: number[] = [];
+  const used = new Uint8Array(original.length);
+  const values: unknown[] = [];
   for (let position = 0; position < incoming.length; position += 1) {
     const item = unwrapValue(incoming[position]);
     const identity = identityOf(item, spec.key);
     let match = -1;
     if (identity !== undefined) {
       const found = byIdentity.get(identity);
-      if (found !== undefined && used[found] !== true) match = found;
-    } else if (position < original.length && identities[position] === undefined) {
-      if (used[position] !== true) match = position;
+      if (found !== undefined && used[found] === 0) match = found;
+    } else if (
+      position < original.length &&
+      identities[position] === undefined &&
+      used[position] === 0
+    ) {
+      match = position;
     }
-    if (match !== -1) used[match] = true;
-    matches.push(match);
-  }
-
-  const values: unknown[] = [];
-  for (let position = 0; position < incoming.length; position += 1) {
-    const item = unwrapValue(incoming[position]);
-    const match = matches[position] ?? -1;
     if (match === -1) {
       values.push(item);
       continue;
     }
+    used[match] = 1;
     const previous = original[match];
     if (isWrappable(previous) && isWrappable(item) && sameKind(previous, item)) {
       if (previous !== item) enqueue(previous, item);
@@ -229,7 +226,7 @@ function mergeArray(
   }
   if (spec.merge) {
     for (let index = 0; index < original.length; index += 1) {
-      if (used[index] !== true) values.push(original[index]);
+      if (used[index] === 0) values.push(original[index]);
     }
   }
 

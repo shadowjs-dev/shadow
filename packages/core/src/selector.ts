@@ -67,13 +67,12 @@ export function useSelector<T, K = T>(
   equals?: (key: K, value: T) => boolean,
 ): (key: K) => boolean {
   const entries = new Map<unknown, Entry>();
-  /** The value the entries were last reconciled against; `null` until the first successful apply. */
-  let last: { readonly value: T } | null = null;
+  /** The value the entries were last reconciled against; tracked by `hasLast` until the first apply. */
+  let hasLast = false;
+  let lastValue: T = undefined as T;
 
   const matches = (key: K, value: T): boolean =>
     equals === undefined ? (key as unknown) === value : equals(key, value);
-
-  const currentValue = (): T => (last === null ? untrack(source) : last.value);
 
   const release = (entry: Entry): void => {
     entry.subscribers -= 1;
@@ -81,11 +80,12 @@ export function useSelector<T, K = T>(
   };
 
   const create = (key: K): Entry => {
-    // `equals` is a user callback: it must not subscribe the reader that happens to register the key.
-    const entry = new Entry(
-      key,
-      untrack(() => matches(key, currentValue())),
-    );
+    // Fast path: default equality with an already-settled value needs no closure or untrack wrapper.
+    const initial =
+      equals === undefined && hasLast
+        ? (key as unknown) === lastValue
+        : untrack(() => matches(key, hasLast ? lastValue : source()));
+    const entry = new Entry(key, initial);
     entries.set(key, entry);
     return entry;
   };
@@ -102,12 +102,14 @@ export function useSelector<T, K = T>(
   useRenderEffect(
     () => source(),
     (next) => {
-      const previous = last;
-      last = { value: next };
-      if (previous !== null && equals === undefined) {
+      const hadLast = hasLast;
+      const previousValue = lastValue;
+      hasLast = true;
+      lastValue = next;
+      if (hadLast && equals === undefined) {
         // Default equality: only the entries for the previous and the next key can change.
-        if (previous.value === next) return;
-        const before = entries.get(previous.value);
+        if (previousValue === next) return;
+        const before = entries.get(previousValue);
         if (before !== undefined) setEntry(before, before.key === next);
         const after = entries.get(next);
         if (after !== undefined) setEntry(after, after.key === next);

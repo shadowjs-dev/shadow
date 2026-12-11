@@ -42,8 +42,7 @@ export function runQueued(effect: Computation): void {
 /** Runs every queued effect of one phase, parents before children, siblings by creation. */
 function drain(queue: Computation[], loop: { last: Computation | null } | undefined): number {
   const batch = queue.splice(0, queue.length);
-  // Effects mostly arrive in creation order already: the sort then finds one ascending run and is O(n).
-  batch.sort(byCreation);
+  if (batch.length > 1) batch.sort(byCreation);
   for (const effect of batch) {
     effect.flags &= ~FLAG_QUEUED;
     if ((effect.flags & FLAG_DISPOSED) !== 0) continue;
@@ -297,7 +296,7 @@ export function batch<T>(fn: () => T): T {
  */
 export function flushSync<T = void>(fn?: () => T): T {
   if (rt.flushing) {
-    warn("FLUSH_IN_EFFECT");
+    if (__DEV__) warn("FLUSH_IN_EFFECT");
     return (fn === undefined ? undefined : fn()) as T;
   }
   return runBatched(fn, true);

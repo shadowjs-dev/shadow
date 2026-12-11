@@ -18,8 +18,8 @@ export function keepFocus(at: Node, run: () => void): void {
 }
 
 /** Removes `node` only when it is still a child of `parent`, so detached nodes are ignored. */
-function removeNode(parent: Node, node: Node | undefined): void {
-  if (node !== undefined && node.parentNode === parent) parent.removeChild(node);
+function removeNode(parent: Node, node: Node): void {
+  if (node.parentNode === parent) parent.removeChild(node);
 }
 
 /**
@@ -30,22 +30,20 @@ function removeNode(parent: Node, node: Node | undefined): void {
 function markLongestIncreasing(values: readonly number[], offset: number, marks: Uint8Array): void {
   // tails[k]: index into `values` of the smallest tail of an increasing run of length k + 1.
   const tails: number[] = [];
-  const previous: number[] = values.map(() => -1);
+  const previous = new Int32Array(values.length);
   for (let index = 0; index < values.length; index += 1) {
     const value = values[index] as number;
     let low = 0;
     let high = tails.length;
     while (low < high) {
       const middle = (low + high) >> 1;
-      const probe = values[tails[middle] as number] as number;
-      if (probe < value) low = middle + 1;
+      if ((values[tails[middle] as number] as number) < value) low = middle + 1;
       else high = middle;
     }
-    // `tails[-1]` is undefined, which reads as no predecessor.
-    previous[index] = tails[low - 1] ?? -1;
+    previous[index] = low > 0 ? (tails[low - 1] as number) : -1;
     tails[low] = index;
   }
-  let cursor = tails.at(-1) ?? -1;
+  let cursor = tails.length > 0 ? (tails[tails.length - 1] as number) : -1;
   while (cursor !== -1) {
     marks[(values[cursor] as number) - offset] = 1;
     cursor = previous[cursor] as number;
@@ -109,17 +107,34 @@ export function reconcileNodes(
   if (prevTail === head && nextTail === head) return;
 
   // Everything in the common suffix is already in place, so the middle goes before its first node.
-  const before = nextTail < nextLength ? (next[nextTail] ?? null) : end;
+  const before = nextTail < nextLength ? (next[nextTail] as Node) : end;
 
   if (nextTail === head) {
-    for (let index = head; index < prevTail; index += 1) removeNode(parent, prev[index]);
+    // Fast clear when this region owns every child of an Element (e.g. clearing a table body).
+    if (
+      nextLength === 0 &&
+      end === null &&
+      parent.nodeType === 1 &&
+      prevLength === parent.childNodes.length
+    ) {
+      parent.textContent = "";
+      return;
+    }
+    for (let index = head; index < prevTail; index += 1) removeNode(parent, prev[index] as Node);
+    return;
+  }
+
+  // Pure insertion (initial render or append): skip building the target Map.
+  if (prevTail === head) {
+    for (let index = head; index < nextTail; index += 1) {
+      parent.insertBefore(next[index] as Node, before);
+    }
     return;
   }
 
   const target = new Map<Node, number>();
   for (let index = head; index < nextTail; index += 1) {
-    const node = next[index];
-    if (node !== undefined) target.set(node, index);
+    target.set(next[index] as Node, index);
   }
 
   const survivors: number[] = [];
@@ -134,7 +149,9 @@ export function reconcileNodes(
   // ends with the same tree but not the same steps, and a `<select>` picks its shown option while its options
   // arrive, so a replaced option list would show the wrong value.
   if (survivors.length === 0) {
-    for (const node of next.slice(head, nextTail)) parent.insertBefore(node, before);
+    for (let index = head; index < nextTail; index += 1) {
+      parent.insertBefore(next[index] as Node, before);
+    }
     return;
   }
 
@@ -142,19 +159,20 @@ export function reconcileNodes(
   markLongestIncreasing(survivors, head, stable);
   const movable = typeof (parent as Partial<MovableParent>).moveBefore === "function";
 
-  // Without moveBefore, insertBefore blurs a focused element it moves: the focused element is read once
-  // for the pass and gets the focus back (without scrolling) when the moves took it.
-  const root = parent.getRootNode() as Partial<DocumentOrShadowRoot>;
-  const active = movable ? null : (root.activeElement as HTMLElement | null | undefined);
-  let anchorNode = before;
-  for (let index = nextTail - 1; index >= head; index -= 1) {
-    const node = next[index] as Node;
-    if (stable[index - head] !== 1) {
-      if (movable && node.parentNode === parent)
-        (parent as MovableParent).moveBefore(node, anchorNode);
-      else parent.insertBefore(node, anchorNode);
+  // Without moveBefore, insertBefore blurs a focused element it moves: keepFocus restores it
+  // without scrolling when the moves took it.
+  const place = (): void => {
+    let anchorNode = before;
+    for (let index = nextTail - 1; index >= head; index -= 1) {
+      const node = next[index] as Node;
+      if (stable[index - head] !== 1) {
+        if (movable && node.parentNode === parent)
+          (parent as MovableParent).moveBefore(node, anchorNode);
+        else parent.insertBefore(node, anchorNode);
+      }
+      anchorNode = node;
     }
-    anchorNode = node;
-  }
-  if (active != null && root.activeElement !== active) active.focus({ preventScroll: true });
+  };
+  if (movable) place();
+  else keepFocus(parent, place);
 }

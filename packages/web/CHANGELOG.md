@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.3.0
+
+### Changed
+
+- `insert` and DOM reconciliation: sole-element `textContent` fast path, private symbol tail tracking, fast clear (`textContent = ""`) and pure-insertion paths, `Int32Array` LIS marking, and direct computation binding without intermediate closure slots.
+- Faster template cloning, `className` falsy fast path, and destructured early-event capture.
+
+### Fixed
+
+- `spread`: accepts `{ current }` ref objects in addition to ref callbacks, resetting `.current` to `null` on swap or owner disposal.
+- `<Suspense>`: direct control-flow children stay active while the fallback is shown (`G-013`).
+
 ## 1.2.0
 
 ### Changed

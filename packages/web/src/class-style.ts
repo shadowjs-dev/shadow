@@ -71,6 +71,10 @@ export function applyClass(el: Element, value: unknown, svg: boolean): void {
  * @since 1.0.0
  */
 export function className(el: Element, value: unknown): void {
+  if (value === null || value === undefined || value === false) {
+    if (el.hasAttribute("class")) el.removeAttribute("class");
+    return;
+  }
   applyClass(el, value, el.namespaceURI !== HTML_NS);
 }
 

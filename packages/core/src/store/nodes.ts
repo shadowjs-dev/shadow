@@ -1,7 +1,11 @@
-import { isTracking, notify as notifySource, SignalNode, track } from "../extend";
+import { notify as notifySource, SignalNode, track } from "../extend";
 
 /** Keys that could reach `Object.prototype` if written; they are never stored as own properties. */
-const RESERVED_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+const RESERVED_KEYS: ReadonlySet<string> = /* @__PURE__ */ new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 
 /**
  * Tracking state of one plain object or array. Signals are created lazily, on the first read made
@@ -9,22 +13,24 @@ const RESERVED_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", 
  */
 export interface NodeState {
   /**
-   * One signal per property read in a tracked context, keyed by property name. A signal is only a
-   * notifier (it holds no value), so one that nothing observes any more is dropped by a sweep (see
-   * `signalFor`) and a later read simply makes a new one.
+   * One signal per property read in a tracked context, keyed by property name. Up to 8 keys live
+   * in a flat `[key, signal, ...]` array (avoiding a 220-byte V8 Map per small record); beyond that
+   * it promotes to a Map with periodic unobserved-key sweeps (see `signalFor`).
    */
-  signals: Map<string, SignalNode<number>> | null;
+  signals: Array<string | SignalNode<number>> | Map<string, SignalNode<number>> | null;
   /** Notified when a property is added or removed, or an array changes length. */
   keys: SignalNode<number> | null;
+  /** Notified when any element or length of a tracked array changes (bulk list iteration). */
+  elements: SignalNode<number> | null;
   /** The read-only proxy for this object, created on first read. */
   proxy: object | null;
 }
 
 /** Raw object -> its tracking state. Keys are the raw data, so nothing is stamped on user objects. */
-export const NODES: WeakMap<object, NodeState> = new WeakMap();
+export const NODES: WeakMap<object, NodeState> = /* @__PURE__ */ new WeakMap();
 
 /** Any store proxy (read-only or draft) -> the raw object it wraps. */
-export const RAW: WeakMap<object, object> = new WeakMap();
+export const RAW: WeakMap<object, object> = /* @__PURE__ */ new WeakMap();
 
 /** True for the keys that must never be written as own properties. */
 export function isReservedKey(key: string): boolean {
@@ -50,15 +56,26 @@ export function unwrapValue(value: unknown): unknown {
 function containsProxy(root: object): boolean {
   const seen = new Set<object>([root]);
   const stack: object[] = [root];
+  const check = (member: unknown): boolean => {
+    if (typeof member !== "object" || member === null) return false;
+    if (RAW.has(member)) return true;
+    if (isWrappable(member) && !seen.has(member)) {
+      seen.add(member);
+      stack.push(member);
+    }
+    return false;
+  };
   while (stack.length > 0) {
-    const container = stack.pop() as object;
-    for (const key of Object.keys(container)) {
-      const member: unknown = Reflect.get(container, key);
-      if (typeof member !== "object" || member === null) continue;
-      if (RAW.has(member)) return true;
-      if (isWrappable(member) && !seen.has(member)) {
-        seen.add(member);
-        stack.push(member);
+    const current = stack.pop() as object;
+    if (Array.isArray(current)) {
+      for (let i = 0, len = current.length; i < len; i += 1) {
+        if (check(current[i])) return true;
+      }
+    } else {
+      for (const key in current) {
+        if (Object.hasOwn(current, key) && check((current as Record<string, unknown>)[key])) {
+          return true;
+        }
       }
     }
   }
@@ -88,14 +105,15 @@ export function unwrapDeep(value: unknown): unknown {
     const source = queue[head] as object;
     const target = copies.get(source) as object;
     for (const key of Object.keys(source)) {
-      let member: unknown = Reflect.get(source, key);
+      const original: unknown = Reflect.get(source, key);
+      let member: unknown = original;
       if (typeof member === "object" && member !== null) {
         const raw = RAW.get(member);
         if (raw !== undefined) member = raw;
         else if (isWrappable(member)) {
           const known = copies.has(member);
           member = copyOf(member);
-          if (!known) queue.push(Reflect.get(source, key) as object);
+          if (!known) queue.push(original as object);
         }
       }
       Object.defineProperty(target, key, {
@@ -118,20 +136,48 @@ export function readRaw(target: object, key: string): unknown {
 export function nodeOf(raw: object): NodeState {
   let node = NODES.get(raw);
   if (node === undefined) {
-    node = { signals: null, keys: null, proxy: null };
+    node = { signals: null, keys: null, elements: null, proxy: null };
     NODES.set(raw, node);
   }
   return node;
 }
 
+/** Flat array length (8 key/signal pairs) above which `signals` promotes to a Map. */
+const FLAT_LIMIT = 16;
+
 /** The map size at which the first sweep of unobserved key signals runs. */
 const SWEEP_AT = 256;
 
+function notifyKey(node: NodeState, key: string): void {
+  const signals = node.signals;
+  if (signals === null) return;
+  if (Array.isArray(signals)) {
+    const at = signals.indexOf(key);
+    if (at !== -1) notifySource(signals[at + 1] as SignalNode<number>);
+    return;
+  }
+  const signal = signals.get(key);
+  if (signal !== undefined) notifySource(signal);
+}
+
 function signalFor(node: NodeState, key: string): SignalNode<number> {
-  let signals = node.signals;
-  if (signals === null) {
-    signals = new Map();
-    node.signals = signals;
+  node.signals ??= [];
+  const signals = node.signals;
+  if (Array.isArray(signals)) {
+    const at = signals.indexOf(key);
+    if (at !== -1) return signals[at + 1] as SignalNode<number>;
+    const signal = new SignalNode(0, false);
+    if (signals.length < FLAT_LIMIT) {
+      signals.push(key, signal);
+      return signal;
+    }
+    const map = new Map<string, SignalNode<number>>();
+    for (let i = 0; i < signals.length; i += 2) {
+      map.set(signals[i] as string, signals[i + 1] as SignalNode<number>);
+    }
+    map.set(key, signal);
+    node.signals = map;
+    return signal;
   }
   let signal = signals.get(key);
   if (signal === undefined) {
@@ -142,8 +188,8 @@ function signalFor(node: NodeState, key: string): SignalNode<number> {
     const size = signals.size;
     if (size >= SWEEP_AT && (size & (size - 1)) === 0) {
       // Safe at any time: a signal carries no value, and the next read of its key makes a fresh one.
-      for (const [other, node] of signals) {
-        if ((node.observers?.length ?? 0) === 0) signals.delete(other);
+      for (const [other, entry] of signals) {
+        if ((entry.observers?.length ?? 0) === 0) signals.delete(other);
       }
     }
     signal = new SignalNode(0, false);
@@ -154,24 +200,27 @@ function signalFor(node: NodeState, key: string): SignalNode<number> {
 
 /** Subscribes the running computation (if any) to one property of the object. */
 export function trackProperty(node: NodeState, key: string): void {
-  if (!isTracking()) return;
   track(signalFor(node, key));
 }
 
 /** Subscribes the running computation (if any) to the key set of the object. */
 export function trackKeys(node: NodeState): void {
-  if (!isTracking()) return;
   if (node.keys === null) node.keys = new SignalNode(0, false);
   track(node.keys);
+}
+
+/** Subscribes the running computation (if any) to any element or length change of an array. */
+export function trackElements(node: NodeState): void {
+  if (node.elements === null) node.elements = new SignalNode(0, false);
+  track(node.elements);
 }
 
 /**
  * Notifies the observers of one signal. The same engine steps as a signal write: mark the
  * observers dirty, then request a flush (which the surrounding batch defers).
  */
-function notify(signal: SignalNode<number> | null | undefined): void {
-  if (signal === undefined || signal === null) return;
-  notifySource(signal);
+function notify(signal: SignalNode<number> | null): void {
+  if (signal !== null) notifySource(signal);
 }
 
 function isIndexKey(key: string): boolean {
@@ -183,8 +232,15 @@ function isIndexKey(key: string): boolean {
 function notifyIndicesFrom(node: NodeState, from: number): void {
   const signals = node.signals;
   if (signals === null) return;
-  for (const [key, signal] of signals) {
-    if (isIndexKey(key) && Number(key) >= from) notify(signal);
+  const hit = (key: string, signal: SignalNode<number>): void => {
+    if (isIndexKey(key) && Number(key) >= from) notifySource(signal);
+  };
+  if (Array.isArray(signals)) {
+    for (let i = 0; i < signals.length; i += 2) {
+      hit(signals[i] as string, signals[i + 1] as SignalNode<number>);
+    }
+  } else {
+    for (const [key, signal] of signals) hit(key, signal);
   }
 }
 
@@ -204,7 +260,7 @@ export function writeRaw(target: object, key: string, value: unknown): boolean {
   value = unwrapDeep(value);
   const array = Array.isArray(target);
   const had = Object.hasOwn(target, key);
-  if (had && Object.is(readRaw(target, key), value)) return false;
+  if (had && Object.is(Reflect.get(target, key), value)) return false;
   const before = array ? (target as unknown[]).length : 0;
   if (!Reflect.set(target, key, value)) {
     throw new TypeError(
@@ -215,12 +271,13 @@ export function writeRaw(target: object, key: string, value: unknown): boolean {
   }
   const node = NODES.get(target);
   if (node === undefined) return true;
-  notify(node.signals?.get(key));
+  notifyKey(node, key);
   if (!had) notify(node.keys);
   if (array) {
+    notify(node.elements);
     const after = (target as unknown[]).length;
     if (after !== before) {
-      notify(node.signals?.get("length"));
+      notifyKey(node, "length");
       notify(node.keys);
       if (after < before) notifyIndicesFrom(node, after);
     }
@@ -249,7 +306,8 @@ export function deleteRaw(target: object, key: string, cleanup = false): boolean
   }
   const node = NODES.get(target);
   if (node === undefined) return true;
-  notify(node.signals?.get(key));
+  notifyKey(node, key);
   notify(node.keys);
+  if (Array.isArray(target)) notify(node.elements);
   return true;
 }

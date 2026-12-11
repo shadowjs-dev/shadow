@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+### Fixed
+
+- Fixed `F-040` in both the TypeScript and Rust (`native` + `wasm`) compilers with O(N log N) derived-expression resolution and full parity across live and fuzz suites.
+
 ## 1.2.0
 
 ### Changed

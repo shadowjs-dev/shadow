@@ -5,6 +5,7 @@ import {
   disposeOwner,
   type ErrorHandler,
   handleError,
+  isTracking,
   Owner,
   runInScope,
   ShadowError,
@@ -71,6 +72,8 @@ function listRoot(root: Owner): void {
   addCleanup(root, releaseRoot);
 }
 
+const UNTRACK_SCOPE = { listener: null } as const;
+
 /**
  * Runs `fn` without subscribing the running computation to anything `fn` reads. Use it inside an
  * effect or a memo to read a value without re-running when that value changes. The current owner
@@ -92,7 +95,7 @@ function listRoot(root: Owner): void {
  * @since 1.0.0
  */
 export function untrack<T>(fn: () => T): T {
-  return runInScope({ listener: null }, fn);
+  return isTracking() ? runInScope(UNTRACK_SCOPE, fn) : fn();
 }
 
 /**
@@ -216,7 +219,7 @@ export function getOwner(): Owner | null {
 export function runWithOwner<T>(owner: Owner | null, fn: () => T): T {
   let target = owner;
   if (target?.disposed) {
-    warn("RUN_WITH_DISPOSED_OWNER");
+    if (__DEV__) warn("RUN_WITH_DISPOSED_OWNER");
     target = null;
   }
   return runInScope({ owner: target, listener: null }, fn);
@@ -243,7 +246,7 @@ export function runWithOwner<T>(owner: Owner | null, fn: () => T): T {
 export function onCleanup(fn: Cleanup): void {
   const owner = currentOwner();
   if (owner === null) {
-    warn("NO_OWNER_CLEANUP");
+    if (__DEV__) warn("NO_OWNER_CLEANUP");
     return;
   }
   addCleanup(owner, fn);
@@ -272,7 +275,7 @@ export function onCleanup(fn: Cleanup): void {
 export function onError(handler: ErrorHandler): void {
   const owner = currentOwner();
   if (owner === null) {
-    warn("NO_OWNER_ERROR");
+    if (__DEV__) warn("NO_OWNER_ERROR");
     return;
   }
   if (owner.errorHandlers === null) owner.errorHandlers = [handler];

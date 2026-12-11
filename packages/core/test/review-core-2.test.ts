@@ -48,7 +48,8 @@ describe("review of core, round two: store signals", () => {
         dispose();
       });
     }
-    const size = NODES.get(raw)?.signals?.size ?? 0;
+    const signals = NODES.get(raw)?.signals;
+    const size = signals == null ? 0 : Array.isArray(signals) ? signals.length / 2 : signals.size;
     // 300 observed keys plus at most the headroom of the sweep, far below the 5300 keys read.
     expect(size).toBeLessThan(1500);
     // A key read again after its signal was released sees the current value and stays reactive.

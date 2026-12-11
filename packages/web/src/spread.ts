@@ -49,6 +49,12 @@ function applyKey(
       const callRef = value as (node: Element) => unknown;
       const cleanup = untrack(() => callRef(el));
       if (typeof cleanup === "function") state.unref = cleanup as () => void;
+    } else if (value !== null && typeof value === "object" && "current" in value) {
+      const holder = value as { current: unknown };
+      holder.current = el;
+      state.unref = () => {
+        holder.current = null;
+      };
     }
     return;
   }

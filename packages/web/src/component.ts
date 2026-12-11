@@ -9,7 +9,7 @@ import {
 import { currentScope, enterComponent } from "./internal/hydration-scope";
 
 /** Dev-only: the name each component was created with, for devtools. Weak, so components are not kept alive. */
-const componentNames = new WeakMap<object, string>();
+const componentNames = /* @__PURE__ */ new WeakMap<object, string>();
 
 /**
  * Calls a component untracked, under a new owner that is a child of the current one: cleanups and

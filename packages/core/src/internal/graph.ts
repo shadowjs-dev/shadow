@@ -81,9 +81,7 @@ export type Edges<T> = Array<T | number>;
  */
 export class Signal<T = unknown> implements Source {
   /** Always 0, the kind of a signal. */
-  readonly kind: number = KIND_SIGNAL;
-  // Fields the constructor assigns are `declare`d: a plain field would also emit an empty initializer
-  // (`parent;`) that every bundle carries.
+  declare readonly kind: number;
   /**
    * The current value. Assigning it directly notifies no one: use `writeSignal`, or call `notify`
    * after the assignment.
@@ -92,9 +90,9 @@ export class Signal<T = unknown> implements Source {
   /** Decides whether a write is a change; `false` treats every write as one. */
   declare equals: Equals<T>;
   /** The computations that read this signal in their last run, as pairs (see {@link Source.observers}). */
-  observers: Edges<Computation> | null = null;
+  declare observers: Edges<Computation> | null;
   /** Stamp of the last computation run that tracked this signal (dedupes repeated reads). */
-  stamp = 0;
+  declare stamp: number;
   /**
    * Label shown by devtools and diagnostics.
    * @default undefined (the signal is unnamed)
@@ -108,8 +106,10 @@ export class Signal<T = unknown> implements Source {
    * @param name Devtools label, or undefined for an unnamed signal.
    */
   constructor(value: T, equals: Equals<T>, name?: string) {
+    this.kind = this.stamp = KIND_SIGNAL;
     this.value = value;
     this.equals = equals;
+    this.observers = null;
     this.name = name;
     if (__DEV__) report(DEVTOOLS_EVENT.SIGNAL_CREATED, this, rt.owner, name, value);
   }
@@ -142,27 +142,27 @@ export class Computation extends Owner implements Source {
   /** A memo's last value; an effect's last computed value when it has an `apply` stage. */
   declare value: unknown;
   /** The error a memo's last run threw, rethrown to its readers; undefined when it succeeded. */
-  error: unknown = undefined;
+  declare error: unknown;
   /** A memo's equality: readers are notified only when it says the new value differs. */
   declare equals: Equals<unknown>;
   /** The function each run calls with the previous value; null once disposed. */
-  fn: ((previous: never) => unknown) | null;
+  declare fn: ((previous: never) => unknown) | null;
   /**
    * An effect's second stage, run untracked with the computed value and the previous one; null for
    * none and once disposed.
    */
-  apply: ((value: never, previous: never) => unknown) | null = null;
+  declare apply: ((value: never, previous: never) => unknown) | null;
   /**
    * The sources the last run read, in reading order, as pairs: a source, then the index of this computation in that
    * source's `observers`. Read it with `sourcesOf`, which returns the sources alone.
    */
-  sources: Edges<Source> = NO_SOURCES;
+  declare sources: Edges<Source>;
   /** The computations that read this memo in their last run, as pairs (see {@link Source.observers}). */
-  observers: Edges<Computation> | null = null;
+  declare observers: Edges<Computation> | null;
   /** Stamp of the current run while it tracks, and of the last run that tracked this memo. */
-  stamp = 0;
+  declare stamp: number;
   /** During a run: how many leading entries of `sources` were confirmed again (they keep their edges). */
-  trackIndex = 0;
+  declare trackIndex: number;
   /** Creation order; breaks ties between effects at equal depth (G-16). */
   declare seq: number;
   /**
@@ -194,9 +194,12 @@ export class Computation extends Owner implements Source {
     this.flags = flags;
     this.state = DIRTY;
     this.fn = fn;
+    this.apply = this.observers = null;
+    this.sources = NO_SOURCES;
     this.equals = equals;
     this.name = name;
-    this.value = undefined;
+    this.value = this.error = undefined;
+    this.stamp = this.trackIndex = 0;
     this.seq = nextSequence();
     if (__DEV__) {
       report(
@@ -213,8 +216,7 @@ export class Computation extends Owner implements Source {
   protected override release(): void {
     this.flags |= FLAG_DISPOSED;
     unlinkFrom(this, 0);
-    this.fn = null;
-    this.apply = null;
+    this.fn = this.apply = null;
   }
 }
 
@@ -294,31 +296,27 @@ function withEdge<T>(array: Array<T | number>, first: T, second: number): Array<
  */
 export function track(source: Source): void {
   const listener = rt.listener;
-  if (listener === null) return;
-  if (source.stamp === listener.stamp) return;
+  if (listener === null || source.stamp === listener.stamp) return;
   source.stamp = listener.stamp;
   // Same dependency at the same position as last run: keep the edge, touch nothing.
   const position = listener.trackIndex;
-  if (position < listener.sources.length) {
-    if (listener.sources[position] === source) {
+  const sources = listener.sources;
+  if (position < sources.length) {
+    if (sources[position] === source) {
       listener.trackIndex = position + 2;
       return;
     }
     unlinkFrom(listener, position);
   }
-  // Edge arrays are small: most nodes have one to three edges. `push` on a short array reserves room for about sixteen
-  // entries (200 bytes where an exact array takes 64, measured), and a large list pays it for every row. A short array
-  // therefore grows into a new exact one; from sixteen entries on `push` amortizes. Nothing iterates an edge array of
-  // a node while it tracks, so replacing the array is safe.
   const observers = source.observers;
-  const sources = listener.sources;
   const at = observers === null ? 0 : observers.length;
-  const index = sources.length;
+  const index = listener.sources.length;
   source.observers =
     observers === null
       ? [listener, index]
       : (withEdge(observers, listener, index) as Edges<Computation>);
-  listener.sources = withEdge(sources, source, at) as Edges<Source>;
+  listener.sources =
+    index === 0 ? [source, at] : (withEdge(listener.sources, source, at) as Edges<Source>);
   listener.trackIndex = index + 2;
 }
 
@@ -378,20 +376,6 @@ function everyOther<T>(edges: Edges<T>): T[] {
 // Scratch stack for markObservers; never holds data across calls.
 const markStack: Computation[] = [];
 
-function stale(observer: Computation, next: number): void {
-  const previous = observer.state;
-  if (observer.kind === KIND_EFFECT) {
-    if (previous < next) observer.state = next;
-    if (previous === CLEAN) enqueue(observer);
-    else if (!rt.inTransition) rt.hooks?.promote(observer);
-    return;
-  }
-  if (previous >= next) return;
-  observer.state = next;
-  if (previous !== CLEAN) return;
-  if (observer.observers !== null && observer.observers.length > 0) markStack.push(observer);
-}
-
 /**
  * A suspension (a transition read pending data inside a held boundary) keeps the node's value until the
  * boundary releases it. True when `error` was one, and the node was recorded for that wake-up.
@@ -426,16 +410,29 @@ export function isFrozen(node: Computation): boolean {
  * @since 1.0.0
  */
 export function markObservers(source: Source): void {
-  staleObservers(source.observers, DIRTY);
-  while (markStack.length > 0) {
-    staleObservers((markStack.pop() as Computation).observers, CHECK);
+  let observers = source.observers;
+  let next = DIRTY;
+  for (;;) {
+    if (observers !== null) {
+      for (let i = 0; i < observers.length; i += 2) {
+        const observer = observers[i] as Computation;
+        const previous = observer.state;
+        if (observer.kind === KIND_EFFECT) {
+          if (previous < next) observer.state = next;
+          if (previous === CLEAN) enqueue(observer);
+          else if (!rt.inTransition) rt.hooks?.promote(observer);
+        } else if (previous < next) {
+          observer.state = next;
+          if (previous === CLEAN && observer.observers !== null && observer.observers.length > 0) {
+            markStack.push(observer);
+          }
+        }
+      }
+    }
+    if (markStack.length === 0) return;
+    observers = (markStack.pop() as Computation).observers;
+    next = CHECK;
   }
-}
-
-/** Marks every observer in a list of edge pairs stale at the given level. */
-function staleObservers(observers: Edges<Computation> | null, next: number): void {
-  if (observers === null) return;
-  for (let i = 0; i < observers.length; i += 2) stale(observers[i] as Computation, next);
 }
 
 // Scratch frames for updateIfNecessary; entries above `frameTop` are dead.
@@ -473,6 +470,12 @@ export function updateIfNecessary(root: Computation, eagerSources = false): void
           if ((dependency.flags & FLAG_RUNNING) !== 0) throw new ShadowError("CYCLE_DETECTED");
           // An owner that is about to re-run would dispose this dependency: update it first.
           if (!refreshAncestors(dependency)) continue;
+          // A directly DIRTY dependency without eagerSources needs no frame push/pop: recompute directly.
+          if (dependency.state === DIRTY && !eagerSources) {
+            recompute(dependency);
+            if (node.state === DIRTY) break;
+            continue;
+          }
           frameIndex[at] = cursor;
           frameNodes[frameTop] = dependency;
           frameIndex[frameTop] = 0;
@@ -513,16 +516,18 @@ function needsUpdate(node: Computation): boolean {
  */
 export function refreshAncestors(node: Computation): boolean {
   if (!needsUpdate(node)) return false;
-  const stale: Computation[] = [];
+  let stale: Computation[] | undefined;
   for (let owner = node.parent; owner !== null; owner = owner.parent) {
     if (
       owner instanceof Computation &&
       owner.state !== CLEAN &&
       (owner.flags & (FLAG_RUNNING | FLAG_REFRESHING)) === 0
     ) {
+      stale ??= [];
       stale.push(owner);
     }
   }
+  if (stale === undefined) return true;
   for (let i = stale.length - 1; i >= 0; i -= 1) {
     const ancestor = stale[i] as Computation;
     if (needsUpdate(ancestor)) updateIfNecessary(ancestor);
@@ -553,11 +558,24 @@ export function readSignal<T>(signal: Signal<T>): T {
 export function readMemo<T>(memo: Computation): T {
   if ((memo.flags & FLAG_RUNNING) !== 0) throw new ShadowError("CYCLE_DETECTED");
   if (memo.state !== CLEAN && refreshAncestors(memo)) {
-    updateIfNecessary(memo, rt.nesting >= DEEP_LIMIT);
+    if (memo.state === DIRTY && rt.nesting < DEEP_LIMIT) recompute(memo);
+    else updateIfNecessary(memo, rt.nesting >= DEEP_LIMIT);
   }
   if (rt.listener !== null) track(memo);
   if ((memo.flags & FLAG_HAS_ERROR) !== 0) throw memo.error;
   return memo.value as T;
+}
+
+/** Disposes any children and cleanups owned by `node` inside a single disposal guard. */
+function clearOwned(node: Computation): void {
+  if (node.lastChild === null && node.cleanups === null) return;
+  rt.disposing += 1;
+  try {
+    disposeChildren(node);
+    node.runCleanups();
+  } finally {
+    rt.disposing -= 1;
+  }
 }
 
 /** Re-runs a memo or effect: disposes the previous run, re-tracks sources, stores the result. */
@@ -566,19 +584,11 @@ export function recompute(node: Computation): void {
   if (fn === null) return;
   // One disposal for the children and the cleanups: all of them run even when one throws (the errors
   // are held in rt.uncaught), and the node still re-runs (it would stay dirty otherwise).
-  rt.disposing += 1;
-  try {
-    disposeChildren(node);
-    node.runCleanups();
-  } finally {
-    rt.disposing -= 1;
-  }
+  clearOwned(node);
   // Edges are kept and re-confirmed in order while the function runs (see track()).
-  node.trackIndex = 0;
   // Each run starts from a clean slate: handlers, ids and child indices belong to one run.
   node.errorHandlers = null;
-  node.idCount = 0;
-  node.childCount = 0;
+  node.trackIndex = node.idCount = node.childCount = 0;
 
   const previousOwner = rt.owner;
   const previousListener = rt.listener;
@@ -625,15 +635,12 @@ export function recompute(node: Computation): void {
       sourcesOf(node),
     );
   }
-  // The teardown's errors are thrown once the run is settled (unless a flush or an outer disposal collects them).
-  rt.disposing += 1;
-  // The body disposed its own owner and kept going: what it created after that (child computations, cleanups) is
-  // attached to a node nobody disposes again, so it would live and subscribe for good. It goes with the run.
-  if ((node.flags & FLAG_DISPOSED) !== 0) {
-    disposeChildren(node);
-    node.runCleanups();
+  // The body disposed its own owner and kept going, or teardown left uncaught errors to throw once settled.
+  if ((node.flags & FLAG_DISPOSED) !== 0) clearOwned(node);
+  if (rt.uncaught.length > 0) {
+    rt.disposing += 1;
+    finishDisposal();
   }
-  finishDisposal();
 }
 
 /**
@@ -642,6 +649,7 @@ export function recompute(node: Computation): void {
  * reads. Restored in `finally`, so a throwing comparator leaves the register as it found it.
  */
 export function isEqual<T>(equals: (prev: T, next: T) => boolean, prev: T, next: T): boolean {
+  if (equals === Object.is) return Object.is(prev, next);
   const listener = rt.listener;
   rt.listener = null;
   try {
@@ -661,19 +669,24 @@ function settleMemo(
   // A suspended memo keeps its previous value: its readers see nothing change until it resumes.
   if (failed && trySuspend(node, failure)) return false;
   const first = (node.flags & FLAG_UNINIT) !== 0;
-  node.flags &= ~FLAG_UNINIT;
   const hadError = (node.flags & FLAG_HAS_ERROR) !== 0;
+  node.flags &= ~(FLAG_UNINIT | FLAG_HAS_ERROR);
+  node.error = undefined;
   let changed: boolean;
-  if (failed && routeToHandler(node, failure)) {
-    return false;
-  }
   if (failed) {
+    // A memo that fails inside a boundary reports to it and keeps its previous value (unless the handler rethrows).
+    if (hasErrorHandler(node)) {
+      try {
+        handleError(failure, node);
+        return false;
+      } catch (unhandled) {
+        failure = unhandled;
+      }
+    }
     node.flags |= FLAG_HAS_ERROR;
     node.error = failure;
     changed = true;
   } else {
-    node.flags &= ~FLAG_HAS_ERROR;
-    node.error = undefined;
     const equals = node.equals;
     try {
       changed = first || hadError || equals === false || !isEqual(equals, node.value, result);
@@ -685,38 +698,14 @@ function settleMemo(
       changed = true;
     }
   }
-  if (!changed || first) return changed;
-  const observers = node.observers;
-  if (observers === null) return changed;
-  for (let i = 0; i < observers.length; i += 2) {
-    const observer = observers[i] as Computation;
-    if (observer.state === CHECK) observer.state = DIRTY;
+  if (changed && !first && node.observers !== null) {
+    const observers = node.observers;
+    for (let i = 0; i < observers.length; i += 2) {
+      const observer = observers[i] as Computation;
+      if (observer.state === CHECK) observer.state = DIRTY;
+    }
   }
   return changed;
-}
-
-/**
- * A memo that fails inside a boundary (an ancestor registered catchError()/onError()) reports to it
- * when it fails, and keeps its previous value. Readers then see that value instead of the error:
- * the reader may live outside the boundary (the DOM region that displays the memo's result), where a
- * rethrown error would escape the very boundary meant to catch it. Without a handler the error is
- * stored and rethrown to readers, so it is never silent.
- *
- * The first computation counts too: its value is `undefined`, and it is typically read by a
- * consumer outside the boundary (a DOM region), not by the code that created it.
- */
-function routeToHandler(node: Computation, failure: unknown): boolean {
-  if (!hasErrorHandler(node)) return false;
-  node.flags &= ~FLAG_HAS_ERROR;
-  node.error = undefined;
-  try {
-    handleError(failure, node);
-  } catch (unhandled) {
-    // The chain ended in a handler that rethrew: readers see it, as for any unhandled failure.
-    node.flags |= FLAG_HAS_ERROR;
-    node.error = unhandled;
-  }
-  return true;
 }
 
 function settleEffect(node: Computation, result: unknown, failed: boolean, failure: unknown): void {

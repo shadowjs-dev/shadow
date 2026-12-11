@@ -6,6 +6,7 @@ import {
   type SuspenseTracker,
   useContext,
   useMemo,
+  useRenderEffect,
 } from "@shadow-js/core";
 import {
   type BoundaryHold,
@@ -128,35 +129,44 @@ export function Suspense(props: SuspenseProps): Accessor<unknown> {
   // Inside a <SuspenseList> the boundary also waits for its turn to be revealed.
   const slot = __SERVER__ ? null : registerInList(() => count() === 0);
   const boundary = createOwner();
-  boundary.gate = () => count() > 0 || (slot !== null && !slot.reveal());
+  const gate = (): boolean => count() > 0 || (slot !== null && !slot.reveal());
+  boundary.gate = gate;
+  const contentScope = childScope(key);
   const content = runWithOwner(boundary, () =>
-    withScope(childScope(key), () =>
-      SuspenseContext({
+    withScope(contentScope, () => {
+      const inner = SuspenseContext({
         value: tracker,
         get children() {
           return props.children;
         },
-      }),
-    ),
+      }) as () => unknown;
+      if (!__SERVER__) {
+        // Keep a direct control-flow child (a memoized accessor like Show/Switch/For) evaluated while
+        // the boundary shows its fallback (G-013), without flattening nested accessors in one scope.
+        useRenderEffect(() => {
+          if (!gate()) return;
+          const child = inner();
+          if (typeof child === "function") (child as () => unknown)();
+        });
+      }
+      return inner;
+    }),
   );
-  if (__SERVER__) return suspenseOnServer(props, key, count, content as () => unknown);
+  if (__SERVER__) return suspenseOnServer(props, key, count, content);
   const fallbackScope = childScope(key === undefined ? undefined : `${key}f`);
   return useMemo<unknown>(
     (previous) => {
       // Read first: the memo depends on the count even while held, so it runs again when the hold ends.
-      count();
+      const pending = count();
       // A transition holds the boundary: the content stays as it was (the same value, so no DOM change).
       if (holding() && previous !== undefined) return previous;
-      if (slot === null) {
-        if (count() > 0) return withScope(fallbackScope, () => props.fallback);
+      if (pending === 0 && (slot === null || slot.reveal())) {
         revealed();
-        return (content as () => unknown)();
+        return content();
       }
-      if (count() === 0 && slot.reveal()) {
-        revealed();
-        return (content as () => unknown)();
-      }
-      return slot.showFallback() ? withScope(fallbackScope, () => props.fallback) : null;
+      if (slot === null || slot.showFallback())
+        return withScope(fallbackScope, () => props.fallback);
+      return null;
     },
     { allowWrites: true },
   );

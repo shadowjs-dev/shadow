@@ -55,4 +55,51 @@ describe("Suspense and the readers that hold it", () => {
     expect(host.textContent).toBe("loading");
     dispose();
   });
+
+  it("[SUS-G13] a direct control-flow child of Suspense updates while the fallback is shown without rebuilding twice", async () => {
+    const directSource = `
+import { useResource, useSignal } from "@shadow-js/core";
+import { Show, Suspense } from "@shadow-js/web";
+
+export const control = { setTab: (tab) => {}, builds: 0 };
+function TabB() {
+  control.builds += 1;
+  return <b>direct tab b</b>;
+}
+export function App() {
+  const [tab, setTab] = useSignal("a");
+  control.setTab = setTab;
+  const never = useResource(() => new Promise(() => {}));
+  return (
+    <Suspense fallback={<i>loading</i>}>
+      <Show when={tab() === "a"} fallback={<TabB />}>
+        <p>a:{never()}</p>
+      </Show>
+    </Suspense>
+  );
+}
+`;
+    const mod = await load<{
+      App: () => unknown;
+      control: { setTab: (tab: string) => void; builds: number };
+    }>(directSource);
+    const host = document.createElement("div");
+    document.body.append(host);
+    hosts.push(host);
+    const dispose = render(() => mod.App(), host);
+    flushSync();
+    expect(host.textContent).toBe("loading");
+
+    mod.control.setTab("b");
+    flushSync();
+    await Promise.resolve();
+    flushSync();
+    expect(host.textContent).toBe("direct tab b");
+    expect(mod.control.builds).toBe(1);
+
+    mod.control.setTab("a");
+    flushSync();
+    expect(host.textContent).toBe("loading");
+    dispose();
+  });
 });

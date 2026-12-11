@@ -173,6 +173,24 @@
       "guide": "SKILL.md#hydration_key_miss"
     },
     {
+      "code": "HYDRATION_MISMATCH",
+      "area": "DOM runtime",
+      "kind": "warning",
+      "summary": "During hydrate() the element the server sent under a key has another tag than the one the client renders there (expected <p> but the server sent <div>); the message shows the server's opening tag and the start of its text, escaped.",
+      "fix": "render the same components in the same order on both sides; defer client-only content to onMount.",
+      "url": "https://shadowjs.net/faq/diagnostics/#hydration_mismatch",
+      "guide": "SKILL.md#hydration_mismatch"
+    },
+    {
+      "code": "HYDRATION_TEXT_MISMATCH",
+      "area": "DOM runtime",
+      "kind": "warning",
+      "summary": "During hydrate() a dynamic text the client computed differs from the text the server wrote in the same place.",
+      "fix": "give the client the data the server rendered with (the resource cache does this for resources), and move values that only the browser knows to onMount or useExternalStore with a getServerSnapshot.",
+      "url": "https://shadowjs.net/faq/diagnostics/#hydration_text_mismatch",
+      "guide": "SKILL.md#hydration_text_mismatch"
+    },
+    {
       "code": "HEAD_OUTSIDE_OWNER",
       "area": "DOM runtime",
       "kind": "warning",

@@ -18,7 +18,7 @@ const SVG_PROPERTY_FAMILY =
   /^(?!clipPathUnits|glyphRef|marker(?:Height|Units|Width)|mask(?:Content)?Units|textLength)(?:alignment|baseline|clip|color|dominant|enable|fill|flood|font|glyph|image|letter|lighting|marker|mask|mix|paint|pointer|shape|stop|stroke|text|transform|unicode|vector|white|word|writing)(?=[A-Z])/;
 
 /** React names whose attribute differs from the lower-cased key, in HTML and SVG alike. */
-const RENAMED: ReadonlyMap<string, string> = new Map([
+const RENAMED: ReadonlyMap<string, string> = /* @__PURE__ */ new Map([
   ["className", "class"],
   ["htmlFor", "for"],
   ["httpEquiv", "http-equiv"],
@@ -53,7 +53,7 @@ export interface EventPlan {
 }
 
 /** React events that bubble under another name. */
-const REACT_EVENTS: ReadonlyMap<string, string> = new Map([
+const REACT_EVENTS: ReadonlyMap<string, string> = /* @__PURE__ */ new Map([
   ["focus", "focusin"],
   ["blur", "focusout"],
   ["doubleclick", "dblclick"],

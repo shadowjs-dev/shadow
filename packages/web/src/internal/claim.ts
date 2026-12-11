@@ -144,7 +144,7 @@ export function claimElement(key: string | undefined): Element | null {
 }
 
 /** Characters that stay readable as escapes in a diagnostic snippet: markup, quotes and ampersands. */
-const SNIPPET_ESCAPES: ReadonlyMap<string, string> = new Map([
+const SNIPPET_ESCAPES: ReadonlyMap<string, string> = /* @__PURE__ */ new Map([
   ["<", "\\u003c"],
   [">", "\\u003e"],
   ["&", "\\u0026"],
@@ -244,7 +244,7 @@ export function checkClaimedText(
 }
 
 /** HTML elements whose content is text and nothing else: no comment can mark a region inside them. */
-const TEXT_ONLY = new Set(["script", "style", "title", "textarea"]);
+const TEXT_ONLY = /* @__PURE__ */ new Set(["script", "style", "title", "textarea"]);
 
 /**
  * True for a `script`, `style`, `title` or `textarea`, in whichever namespace the parser put it: `Dynamic` knows no
@@ -367,9 +367,8 @@ export function claimPortal(key: string | undefined): Node[] | undefined {
     if (node.nodeType === 8 && isRegionMarker(node as Comment)) body.removeChild(node);
     else content.push(node);
   }
-  for (const node of [nodes[open], nodes[close]]) {
-    if (node !== undefined) body.removeChild(node);
-  }
+  body.removeChild(nodes[open] as Node);
+  body.removeChild(nodes[close] as Node);
   for (const node of content) {
     if (node.nodeType !== 1) continue;
     const element = node as Element;
@@ -401,7 +400,8 @@ export function releaseUnclaimedPortals(body: Node): void {
         index > open && isComment(node, PORTAL_CLOSE + data.slice(PORTAL_OPEN.length)),
     );
     const last = close === -1 ? open : close;
-    for (const node of nodes.slice(open, last + 1)) {
+    for (let i = open; i <= last; i += 1) {
+      const node = nodes[i] as Node;
       if (node.parentNode === body) body.removeChild(node);
     }
     open = last;

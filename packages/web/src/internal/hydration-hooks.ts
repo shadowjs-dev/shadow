@@ -21,7 +21,8 @@ export interface Claims {
   withoutClaiming<T>(fn: () => T): T;
 }
 
-const idle: Claims = {
+/** The idle (non-hydrating) claims implementation; pointer-compared on the hot path. @internal */
+export const idleClaims: Claims = {
   claimElement: () => null,
   takeRegion: () => undefined,
   liftedRegions: () => undefined,
@@ -45,4 +46,4 @@ const idle: Claims = {
  * @see Claims
  * @since 1.0.0
  */
-export const claims: { current: Claims } = { current: idle };
+export const claims: { current: Claims } = { current: idleClaims };

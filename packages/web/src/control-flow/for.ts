@@ -1,4 +1,4 @@
-import { type Accessor, mapArray, untrack } from "@shadow-js/core";
+import { type Accessor, mapArray } from "@shadow-js/core";
 
 /**
  * Props of {@link For} without `key`: rows are matched by item reference.
@@ -52,12 +52,12 @@ export interface ForKeyedProps<T> {
 export type ForProps<T> = ForUnkeyedProps<T> | ForKeyedProps<T>;
 
 /**
- * Calls the row callback. `props.children` is read untracked, once per row.
+ * Calls the row callback. `mapArray` already runs the callback untracked, so reading `props.children`
+ * here subscribes to nothing and avoids a per-row closure.
  * @internal
  */
 function renderRow(props: { readonly children: unknown }, item: unknown, index: () => number) {
-  const render = untrack(() => props.children) as (item: unknown, index: () => number) => unknown;
-  return render(item, index);
+  return (props.children as (item: unknown, index: () => number) => unknown)(item, index);
 }
 
 /**

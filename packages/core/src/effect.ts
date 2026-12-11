@@ -29,14 +29,13 @@ export interface DeferredEffectOptions extends EffectOptions {
 function createEffect(
   fn: (previous: never) => unknown,
   apply: ((value: never, previous: never) => unknown) | null,
-  render: boolean,
   defer: boolean,
   name: string | undefined,
 ): void {
   // Effects never run on the server (G-24): no node, no ownership slot, no cost.
   if (__SERVER__) return;
   if (__DEV__ && currentOwner() === null) warn("NO_OWNER_EFFECT");
-  const gate = render ? null : (currentOwner()?.gate ?? null);
+  const gate = currentOwner()?.gate ?? null;
   if (gate !== null) {
     // Held until the gate first opens (a Suspense boundary resolving). The gate is only read until
     // then, so later changes of it never re-run the effect. `closed` is what the latest run of `fn`
@@ -65,7 +64,6 @@ function createEffect(
   createComputation({
     kind: "effect",
     fn,
-    render,
     defer,
     apply: apply ?? undefined,
     name,
@@ -137,13 +135,12 @@ export function useEffect(
     createEffect(
       first,
       second as (value: never, previous: never) => unknown,
-      false,
       third?.defer === true,
       third?.name,
     );
   } else {
-    if (Array.isArray(second)) warn("EFFECT_DEPS_IGNORED");
-    createEffect(first, null, false, false, (second as EffectOptions | undefined)?.name);
+    if (__DEV__ && Array.isArray(second)) warn("EFFECT_DEPS_IGNORED");
+    createEffect(first, null, false, (second as EffectOptions | undefined)?.name);
   }
 }
 
@@ -174,13 +171,15 @@ export function useRenderEffect<T>(
   compute: () => T,
   apply?: (value: T, previous: T | undefined) => void | Cleanup,
 ): void {
-  createEffect(
-    compute,
-    (apply ?? null) as ((value: never, previous: never) => unknown) | null,
-    true,
-    false,
-    undefined,
-  );
+  // Effects never run on the server (G-24): no node, no ownership slot, no cost.
+  if (__SERVER__) return;
+  if (__DEV__ && currentOwner() === null) warn("NO_OWNER_EFFECT");
+  createComputation({
+    kind: "effect",
+    fn: compute,
+    render: true,
+    apply: apply as ((value: never, previous: never) => unknown) | undefined,
+  });
 }
 
 /**
@@ -202,5 +201,5 @@ export function useRenderEffect<T>(
  * @since 1.0.0
  */
 export function onMount(fn: () => void | Cleanup): void {
-  createEffect(() => untrack(fn), null, false, false, "onMount");
+  createEffect(() => untrack(fn), null, false, "onMount");
 }

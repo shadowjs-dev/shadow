@@ -422,4 +422,27 @@ describe("state-bearing props through spread", () => {
     flushSync(() => setText(undefined as unknown as string));
     expect(input.value).toBe("");
   });
+
+  it("[SPR-REF-OBJ] spread supports { current } ref objects and resets them on swap and disposal", () => {
+    const el = mount();
+    const first = { current: null as Element | null };
+    const second = { current: null as Element | null };
+    const [active, setActive] = useSignal<{ current: Element | null } | undefined>(first);
+    let stop: (() => void) | undefined;
+    createRoot((dispose) => {
+      stop = dispose;
+      spread(el, {
+        get ref() {
+          return active();
+        },
+      });
+    });
+    expect(first.current).toBe(el);
+    expect(second.current).toBeNull();
+    flushSync(() => setActive(second));
+    expect(first.current).toBeNull();
+    expect(second.current).toBe(el);
+    stop?.();
+    expect(second.current).toBeNull();
+  });
 });

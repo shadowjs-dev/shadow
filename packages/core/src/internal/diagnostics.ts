@@ -31,7 +31,7 @@ export class ShadowError extends Error {
     super(
       __DEV__
         ? formatMessage(code) + where(code, owner === undefined ? rt.owner : owner)
-        : formatMessage(code),
+        : `SHADOW_${code}`,
     );
     this.name = "ShadowError";
     this.code = code;

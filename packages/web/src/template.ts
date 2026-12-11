@@ -1,6 +1,6 @@
 import { checkClaimedTag } from "./internal/claim";
 import { warnOnce } from "./internal/diagnostics";
-import { claims } from "./internal/hydration-hooks";
+import { claims, idleClaims } from "./internal/hydration-hooks";
 import { nextKey } from "./internal/hydration-scope";
 import { MATHML_NS, TEMPLATE_IMPORT_NODE, TEMPLATE_MATHML, TEMPLATE_SVG } from "./internal/names";
 
@@ -34,25 +34,23 @@ function warnDuplicateClass(html: string): void {
  * MathML wrapper as HTML (some DOM implementations do not parse foreign content).
  */
 function inNamespace(source: Element, namespace: string): Element {
-  const doc = document;
-  const copyOf = (element: Element): Element => {
-    const copy = doc.createElementNS(namespace, element.localName);
-    for (const attribute of Array.from(element.attributes)) {
-      copy.setAttribute(attribute.name, attribute.value);
-    }
+  const copyOf = (el: Element): Element => {
+    const copy = document.createElementNS(namespace, el.localName);
+    for (const attr of el.attributes) copy.setAttribute(attr.name, attr.value);
     return copy;
   };
   const root = copyOf(source);
-  const stack: Array<[Element, Element]> = [[source, root]];
+  const stack: Element[] = [source, root];
   while (stack.length > 0) {
-    const [from, to] = stack.pop() as [Element, Element];
-    for (const child of Array.from(from.childNodes)) {
-      if (child instanceof Element) {
-        const copy = copyOf(child);
+    const to = stack.pop() as Element;
+    const from = stack.pop() as Element;
+    for (const child of from.childNodes) {
+      if (child.nodeType === 1) {
+        const copy = copyOf(child as Element);
         to.appendChild(copy);
-        stack.push([child, copy]);
-      } else if (child instanceof Text) {
-        to.appendChild(doc.createTextNode(child.data));
+        stack.push(child as Element, copy);
+      } else if (child.nodeType === 3) {
+        to.appendChild(document.createTextNode((child as Text).data));
       }
     }
   }
@@ -67,15 +65,14 @@ function parse(html: string, flags: number): Node[] {
     (flags & TEMPLATE_SVG) !== 0 ? "svg" : (flags & TEMPLATE_MATHML) !== 0 ? "math" : null;
   if (wrapper === null) {
     holder.innerHTML = html;
-    return Array.from(holder.content.childNodes);
+    return [...holder.content.childNodes];
   }
   holder.innerHTML = `<${wrapper}>${html}</${wrapper}>`;
   const root = holder.content.firstChild;
   if (!(root instanceof Element)) return [];
-  if (wrapper === "math" && root.namespaceURI !== MATHML_NS) {
-    return Array.from(inNamespace(root, MATHML_NS).childNodes);
-  }
-  return Array.from(root.childNodes);
+  const source =
+    wrapper === "math" && root.namespaceURI !== MATHML_NS ? inNamespace(root, MATHML_NS) : root;
+  return [...source.childNodes];
 }
 
 /**
@@ -102,7 +99,7 @@ function parse(html: string, flags: number): Node[] {
  */
 export function template(html: string, flags = 0): () => Node {
   const importNode = (flags & TEMPLATE_IMPORT_NODE) !== 0;
-  let roots: Node[] | undefined;
+  let cached: Node | Node[] | undefined;
   // Development holds the parsed roots weakly: the browser never frees an evaluated module, so a
   // hot-updated template would otherwise keep its parsed copy alive for the whole session. Only the
   // `__DEV__` branches reach this helper and `weakRoots`, so production builds carry neither.
@@ -118,25 +115,32 @@ export function template(html: string, flags = 0): () => Node {
     importNode ? document.importNode(node, true) : node.cloneNode(true);
   return () => {
     // While hydrating, the next template root is the server's element, not a clone.
-    const claimed = claims.current.claimElement(nextKey());
-    if (claimed !== null) {
-      if (__DEV__) {
-        // The template's only root names the tag the server element must have.
-        const parsed = devRoots();
-        const [only] = parsed;
-        if (parsed.length === 1 && only instanceof Element)
-          checkClaimedTag(claimed, only.localName);
+    if (claims.current !== idleClaims) {
+      const claimed = claims.current.claimElement(nextKey());
+      if (claimed !== null) {
+        if (__DEV__) {
+          // The template's only root names the tag the server element must have.
+          const parsed = devRoots();
+          if (parsed.length === 1 && parsed[0] instanceof Element)
+            checkClaimedTag(claimed, parsed[0].localName);
+        }
+        return claimed;
       }
-      return claimed;
     }
-    // biome-ignore lint/suspicious/noAssignInExpressions: the first call parses the template once; the assignment is the cache.
-    const parsed = __DEV__ ? devRoots() : (roots ??= parse(html, flags));
-    if (parsed.length === 1) {
-      const [only] = parsed;
-      if (only !== undefined) return copy(only);
+    if (__DEV__) {
+      const parsed = devRoots();
+      if (parsed.length === 1 && parsed[0] !== undefined) return copy(parsed[0]);
+      const fragment = document.createDocumentFragment();
+      for (const root of parsed) fragment.appendChild(copy(root));
+      return fragment;
     }
+    if (cached === undefined) {
+      const list = parse(html, flags);
+      cached = list.length === 1 && list[0] !== undefined ? list[0] : list;
+    }
+    if (!Array.isArray(cached)) return copy(cached);
     const fragment = document.createDocumentFragment();
-    for (const root of parsed) fragment.appendChild(copy(root));
+    for (const root of cached) fragment.appendChild(copy(root));
     return fragment;
   };
 }

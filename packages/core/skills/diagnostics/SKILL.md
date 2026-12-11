@@ -804,6 +804,37 @@ describe("HYDRATION_KEY_MISS", () => {
 });
 ```
 
+### HYDRATION_MISMATCH
+
+**Warning, every time it happens** (development only). During `hydrate()` the element the server sent under a key has another tag than the one the client renders there (`expected <p> but the server sent <div>`); the message shows the server's opening tag and the start of its text, escaped. The client adopts the server element anyway, so the page keeps working, but what it shows may not be what the client meant. Causes are those of `HYDRATION_KEY_MISS`: a branch chosen by `isServer`, `window`, time or randomness, data that differs between the two renders, or HTML that a browser extension or a proxy changed.
+
+*Fix:* render the same components in the same order on both sides; defer client-only content to `onMount`.
+
+```tsx
+import { captureWarnings } from "@shadow-js/testing";
+import { hydrate } from "@shadow-js/web";
+import { expect, it } from "vitest";
+
+it("HYDRATION_MISMATCH names the tag the client expected and the one the server sent", () => {
+  const host = document.createElement("div");
+  host.innerHTML = '<div data-hk="0-0">server</div>';
+  document.body.append(host);
+  const { messages, value: dispose } = captureWarnings(() => hydrate(() => <p>server</p>, host));
+  expect(messages.map((message) => message.split("\n")[0])).toEqual([
+    // The server markup is escaped (< for "<"), so raw HTML of the page is never printed.
+    '[shadow HYDRATION_MISMATCH] expected <p> but the server sent <div>; server markup: "\\u003cdiv\\u003e"; text: "server"',
+  ]);
+  dispose();
+  host.remove();
+});
+```
+
+### HYDRATION_TEXT_MISMATCH
+
+**Warning, every time it happens** (development only). During `hydrate()` a dynamic text the client computed differs from the text the server wrote in the same place. The server's text node is kept and its data is set to the client's text, so the page shows the client's value; the message shows both texts, escaped and cut to 40 characters. A region the server left empty claims no text and is not compared. Causes: a value that differs between the two renders (the time, a random id, the locale, a user preference read from `localStorage`), or data the server had and the client did not.
+
+*Fix:* give the client the data the server rendered with (the resource cache does this for resources), and move values that only the browser knows to `onMount` or `useExternalStore` with a `getServerSnapshot`.
+
 ### HEAD_OUTSIDE_OWNER
 
 **Warning, every call** (with where it happened and this page). `useHead()` ran with no current owner, so nothing was registered (a head tag must be removed when its owner is disposed). *Fix:* call `useHead` inside a component or `createRoot`.

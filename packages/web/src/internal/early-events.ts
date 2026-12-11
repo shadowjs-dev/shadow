@@ -55,10 +55,7 @@ interface Capture {
 function readCapture(): Capture | undefined {
   const value: unknown = Reflect.get(globalThis, EARLY_CAPTURE_KEY);
   if (typeof value !== "object" || value === null) return undefined;
-  const queue: unknown = Reflect.get(value, "queue");
-  const targets: unknown = Reflect.get(value, "targets");
-  const names: unknown = Reflect.get(value, "names");
-  const listener: unknown = Reflect.get(value, "listener");
+  const { queue, targets, names, listener } = value as Record<string, unknown>;
   if (!Array.isArray(queue) || !Array.isArray(names) || typeof listener !== "function") {
     return undefined;
   }

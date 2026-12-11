@@ -11,7 +11,7 @@ import { useSignal } from "../signal";
 import { isReservedKey, isWrappable, unwrapValue } from "./nodes";
 import { draftOf, readProxyOf, Transaction } from "./proxies";
 import { snapshot } from "./read";
-import { applyReconcile, reconcile, specOf } from "./reconcile";
+import { applyReconcile, specOf } from "./reconcile";
 import type { MixedInitial, NotMixed, SetStore, Store, StoreResult } from "./types";
 
 /**
@@ -27,9 +27,7 @@ export interface StoreOptions {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
+  return isWrappable(value) && !Array.isArray(value);
 }
 
 /** Whether an update function returned a promise (it was declared `async`, or returned one). */
@@ -116,8 +114,8 @@ function applyPath(root: object, path: unknown[], label: string): void {
         }
         const next =
           typeof value === "function" ? (value as (p: unknown) => unknown)(previous) : value;
-        if (isPlainObject(next) && isWrappable(previous) && !Array.isArray(previous)) {
-          mergeInto(previous as Record<string, unknown>, next, label);
+        if (isPlainObject(next) && isPlainObject(previous)) {
+          mergeInto(previous, next, label);
         } else {
           holder[key] = next;
         }
@@ -160,8 +158,16 @@ function mergeInto(
  */
 const storeHandles = /* @__PURE__ */ new WeakMap<object, Array<{ readonly name: string }>>();
 
-function createDeepStore<T extends object>(initial: T, label: string): [Store<T>, SetStore<T>] {
-  const root = unwrapValue(initial) as object;
+function inTx<R>(root: object, label: string, fn: (draft: object) => R): R {
+  const tx = new Transaction(label);
+  try {
+    return fn(draftOf(root, tx));
+  } finally {
+    tx.open = false;
+  }
+}
+
+function createDeepStore<T extends object>(root: T, label: string): [Store<T>, SetStore<T>] {
   const store = readProxyOf(root) as Store<T>;
 
   // One untyped entry point for every form of update. It is assignable to SetStore<T> because its
@@ -177,12 +183,7 @@ function createDeepStore<T extends object>(initial: T, label: string): [Store<T>
     group(() =>
       untrack(() => {
         if (args.length > 1) {
-          const tx = new Transaction(label);
-          try {
-            applyPath(draftOf(root, tx), args, label);
-          } finally {
-            tx.open = false;
-          }
+          inTx(root, label, (draft) => applyPath(draft, args, label));
           return;
         }
         if (typeof first === "function") {
@@ -191,13 +192,7 @@ function createDeepStore<T extends object>(initial: T, label: string): [Store<T>
             applyReconcile(root, spec, label);
             return;
           }
-          const tx = new Transaction(label);
-          let result: unknown;
-          try {
-            result = (first as (draft: unknown) => unknown)(draftOf(root, tx));
-          } finally {
-            tx.open = false;
-          }
+          const result = inTx(root, label, first as (draft: object) => unknown);
           if (isThenable(result)) {
             throw new TypeError(
               __DEV__
@@ -242,8 +237,7 @@ function replaceWith(root: object, value: unknown, label: string): void {
           : "SHADOW_STORE_ARRAY_UPDATE",
       );
     }
-    const spec = specOf(reconcile(value));
-    if (spec !== undefined) applyReconcile(root, spec, label);
+    applyReconcile(root, { next: value, key: "id", merge: false }, label);
     return;
   }
   if (!isPlainObject(value)) {
@@ -253,12 +247,7 @@ function replaceWith(root: object, value: unknown, label: string): void {
         : "SHADOW_STORE_UPDATE_ARGUMENT",
     );
   }
-  const tx = new Transaction(label);
-  try {
-    mergeInto(draftOf(root, tx) as Record<string, unknown>, value, label);
-  } finally {
-    tx.open = false;
-  }
+  inTx(root, label, (draft) => mergeInto(draft as Record<string, unknown>, value, label));
 }
 
 /**
@@ -314,7 +303,7 @@ function replaceWith(root: object, value: unknown, label: string): void {
 export function useStore<T extends NotMixed<T>>(initial: T, options?: StoreOptions): StoreResult<T>;
 export function useStore<T>(initial: MixedInitial<T>, options?: StoreOptions): StoreResult<T>;
 export function useStore(initial: unknown, options?: StoreOptions): unknown {
-  const label = options?.name === undefined ? "" : ` (${options.name})`;
+  const label = __DEV__ && options?.name !== undefined ? ` (${options.name})` : "";
   const root = unwrapValue(initial);
   if (isWrappable(root)) return createDeepStore(root, label);
   // A single value, which may be plain data later (`Todo[] | null`): objects and arrays that are

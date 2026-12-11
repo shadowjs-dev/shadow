@@ -433,7 +433,7 @@ export function createComputation(options: ComputationOptions): Computation {
     options.name,
   );
   if (memo) {
-    if (options.lazy !== true) updateIfNecessary(node);
+    if (options.lazy !== true) recompute(node);
     return node;
   }
   node.apply = options.apply ?? null;

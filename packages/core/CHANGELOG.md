@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0
+
+### Changed
+
+- Reactive graph hot paths: direct memo recomputation within nesting limits, zero-allocation ancestor refresh, flat single-source edge tracking, `Object.is` fast path, and skipped sort on single-item effect batches.
+- Lists & selectors: `Row` implements `SourceNode` directly, `mapArray` uses flat key tracking and bulk `TRACK_ARRAY` store snapshots (`[LIST-GC-1]` memory reduced 27.0% from 1,156.4 to 844.9 B/row), and `createSelector` avoids per-row `untrack` closures.
+- Stores: hybrid flat-array signal storage (up to 8 keys before promoting to `Map`), zero-allocation `containsProxy`, fused single-pass array reconciliation, and `useRenderEffect` separation from `useEffect` for tighter tree-shaking.
+
 ## 1.2.0
 
 ### Added

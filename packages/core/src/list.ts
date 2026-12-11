@@ -1,14 +1,21 @@
 import {
   type Accessor,
   disposeOwner,
+  notify,
   Owner,
   readSignal,
+  runInScope,
   SignalNode,
+  type SourceNode,
+  track,
   warn,
   writeSignal,
 } from "./extend";
 import { useMemo } from "./memo";
-import { createRoot, getOwner, onCleanup, runWithOwner, untrack } from "./ownership";
+import { getOwner, onCleanup, untrack } from "./ownership";
+
+/** Internal protocol shared with `store/proxies.ts` (zero cross-module import) for bulk array reads. */
+const TRACK_ARRAY = Symbol.for("shadow.array");
 
 /**
  * A list as the list primitives read it. `null`, `undefined` and `false` count as an empty list.
@@ -17,35 +24,41 @@ import { createRoot, getOwner, onCleanup, runWithOwner, untrack } from "./owners
 export type ListSource<T> = () => readonly T[] | null | undefined | false;
 
 /**
- * One mapped row: its own root, its mapped value, and the signals behind `item()` and `index()`. The signals are created
- * by the first read, so a row whose callback never reads its index (or, unkeyed, its item) allocates neither.
+ * One mapped row: its own root, its mapped value, and the reactive source behind `item()`. It
+ * implements `SourceNode` directly for `item` (avoiding a separate SignalNode per row); `indexNode`
+ * is created lazily on the first `index()` read.
  */
-class Row<T, U> {
+class Row<T, U> implements SourceNode {
+  /** A source with no sources of its own, like a signal. */
+  declare readonly kind: number;
+  declare observers: SourceNode["observers"];
+  declare stamp: number;
+  /** Item last written to the row (also the `SourceNode.value`). */
+  declare value: T;
   /** Reuse key: the item itself (unkeyed), `key(item)` (keyed) or the position (indexed). */
   declare readonly key: unknown;
   /** False for a later copy of a key in a keyed list. Such a row is never reused. */
   declare readonly first: boolean;
-  /** Item last written to the row. Kept as a plain field so an unchanged item skips the signal. */
-  declare item: T;
   /** Index last written to the row. */
   declare index: number;
-  value: U = undefined as U;
-  dispose: () => void = noop;
-  /** Created by the first `item()` read; null until then. */
-  private itemNode: SignalNode<T> | null = null;
+  declare mapped: U;
+  declare owner: Owner | null;
   /** Created by the first `index()` read; null until then. */
-  private indexNode: SignalNode<number> | null = null;
+  declare private indexNode: SignalNode<number> | null;
 
   constructor(key: unknown, first: boolean, item: T, index: number) {
+    this.kind = this.stamp = 0;
+    this.observers = this.owner = this.indexNode = null;
     this.key = key;
     this.first = first;
-    this.item = item;
+    this.value = item;
     this.index = index;
+    this.mapped = undefined as U;
   }
 
   readItem(): T {
-    this.itemNode ??= new SignalNode(this.item, Object.is);
-    return readSignal(this.itemNode);
+    track(this);
+    return this.value;
   }
 
   readIndex(): number {
@@ -53,28 +66,16 @@ class Row<T, U> {
     return readSignal(this.indexNode);
   }
 
-  /** List bookkeeping, not a user write: allowed while the list memo computes. */
+  /** List bookkeeping, not a user write: notifies observers directly when the item changed. */
   setItem(next: T): void {
-    this.item = next;
-    if (this.itemNode !== null) writeSignal(this.itemNode, next, { allowInMemo: true });
+    this.value = next;
+    notify(this);
   }
 
   setIndex(next: number): void {
     this.index = next;
     if (this.indexNode !== null) writeSignal(this.indexNode, next, { allowInMemo: true });
   }
-}
-
-/** The dispose of a row whose root has not been made yet. */
-function noop(): void {
-  // Replaced by the root's own dispose before the row is used.
-}
-
-/** One incoming item of a list update, with the key it is matched by. */
-interface Entry<T> {
-  readonly item: T;
-  readonly key: unknown;
-  readonly first: boolean;
 }
 
 /** How incoming items are matched against the rows of the previous update. */
@@ -88,15 +89,7 @@ interface Keying<T> {
 /** The row shown while the list is empty, in its own root. */
 interface Fallback<U> {
   readonly value: U;
-  readonly dispose: () => void;
-}
-
-/** A row chosen by one update, in output order. */
-interface Staged<T, U> {
-  readonly row: Row<T, U>;
-  readonly item: T;
-  readonly position: number;
-  readonly fresh: boolean;
+  readonly owner: Owner;
 }
 
 /**
@@ -172,7 +165,13 @@ export function mapArray<T, U>(
     keyOf === undefined
       ? { keyOf: (item: T) => item, distinct: false }
       : { keyOf: (item: T) => keyOf(item), distinct: true },
-    (item, readItem, readIndex) => map(keyOf === undefined ? item : readItem, readIndex),
+    keyOf === undefined
+      ? (row: Row<T, U>) => map(row.value, () => row.readIndex())
+      : (row: Row<T, U>) =>
+          map(
+            () => row.readItem(),
+            () => row.readIndex(),
+          ),
     options?.fallback,
   );
 }
@@ -206,7 +205,7 @@ export function indexArray<T, U>(
   return listRows(
     list,
     { keyOf: (_item: T, position: number) => position, distinct: false },
-    (_item, readItem, readIndex) => map(readItem, untrack(readIndex)),
+    (row: Row<T, U>) => map(() => row.readItem(), row.index),
     options?.fallback,
   );
 }
@@ -219,7 +218,7 @@ export function indexArray<T, U>(
 function listRows<T, U>(
   list: ListSource<T>,
   keying: Keying<T>,
-  build: (item: T, readItem: () => T, readIndex: () => number) => U,
+  build: (row: Row<T, U>) => U,
   fallback: (() => U) | undefined,
 ): Accessor<U[]> {
   const holder = new Owner(getOwner());
@@ -231,66 +230,117 @@ function listRows<T, U>(
   return useMemo<U[]>(
     () => {
       // Reading the list's contents is tracked, so a store array (proxy) updates the list when an
-      // item is pushed, removed or replaced; user key functions then run untracked.
+      // item is pushed, removed or replaced; store arrays answer TRACK_ARRAY with one shared
+      // element notifier instead of a signal per index.
       const source = listItems(list());
-      const items: readonly unknown[] = Array.isArray(source)
-        ? Array.prototype.slice.call(source)
-        : source;
-      const entries = untrack(() => toEntries(items as readonly never[], keying));
-      const reuse = matchRows(rows, entries);
+      const snapshot = (source as { readonly [TRACK_ARRAY]?: readonly T[] })[TRACK_ARRAY];
+      const items: readonly T[] =
+        snapshot !== undefined
+          ? snapshot
+          : Array.isArray(source)
+            ? (Array.prototype.slice.call(source) as readonly T[])
+            : source;
+      const n = items.length;
+      const previousRows = rows;
+      const previousFallback = emptyFallback;
+      const prevLen = previousRows.length;
+
+      // Keyed/unkeyed keys + duplicate flags computed flat (zero Entry/Staged objects per item).
+      const keys = n > 0 ? new Array<unknown>(n) : undefined;
+      const dups = n > 0 && keying.distinct ? new Uint8Array(n) : null;
+      if (keys !== undefined) {
+        untrack(() => {
+          const seen = dups !== null ? new Set<unknown>() : null;
+          let duplicate = false;
+          for (let position = 0; position < n; position += 1) {
+            const key = keying.keyOf(items[position] as T, position);
+            keys[position] = key;
+            if (seen !== null) {
+              if (seen.has(key)) {
+                (dups as Uint8Array)[position] = 1;
+                duplicate = true;
+              } else {
+                seen.add(key);
+              }
+            }
+          }
+          if (__DEV__ && duplicate) warn("EACH_KEY_DUPLICATE");
+        });
+      }
+
+      // Skip matching completely on initial create (prevLen === 0) and clear (n === 0).
+      const reuse = prevLen > 0 && n > 0 ? matchRows(previousRows, keys as unknown[], dups) : null;
       const created: Row<T, U>[] = [];
-      const staged: Staged<T, U>[] = [];
+      const nextRows = new Array<Row<T, U>>(n);
+      const out = new Array<U>(n);
       let nextFallback: Fallback<U> | undefined;
       try {
-        entries.forEach((entry, position) => {
-          const from = reuse[position] ?? -1;
-          const kept = from === -1 ? undefined : rows[from];
+        for (let position = 0; position < n; position += 1) {
+          const from = reuse === null ? -1 : (reuse[position] ?? -1);
+          const kept = from === -1 ? undefined : previousRows[from];
           if (kept !== undefined) {
-            staged.push({ row: kept, item: entry.item, position, fresh: false });
-            return;
+            nextRows[position] = kept;
+            out[position] = kept.mapped;
+            continue;
           }
-          const row = openRow(holder, entry.key, entry.first, entry.item, position, build);
+          const row = openRow(
+            holder,
+            (keys as unknown[])[position],
+            dups === null || dups[position] === 0,
+            items[position] as T,
+            position,
+            build,
+          );
           created.push(row);
-          staged.push({ row, item: entry.item, position, fresh: true });
-        });
-        if (entries.length === 0 && fallback !== undefined) {
-          nextFallback = emptyFallback ?? openFallback(holder, fallback);
+          nextRows[position] = row;
+          out[position] = row.mapped;
+        }
+        if (n === 0 && fallback !== undefined) {
+          nextFallback = previousFallback ?? openFallback(holder, fallback);
         }
       } catch (error) {
         // Nothing above touched the previous state, so only the rows made in this pass go.
         const failures: unknown[] = [];
-        for (const row of created) disposeCollecting(row.dispose, failures);
-        if (nextFallback !== undefined && nextFallback !== emptyFallback) {
-          disposeCollecting(nextFallback.dispose, failures);
+        for (let i = 0; i < created.length; i += 1) {
+          disposeCollecting((created[i] as Row<T, U>).owner, failures);
+        }
+        if (nextFallback !== undefined && nextFallback !== previousFallback) {
+          disposeCollecting(nextFallback.owner, failures);
         }
         throw combineFailures(error, failures);
       }
 
       // Commit. Writes to retained rows come last, after every creation has succeeded.
       const failures: unknown[] = [];
-      const previousRows = rows;
-      const previousFallback = emptyFallback;
-      rows = staged.map((stage) => stage.row);
+      rows = nextRows;
       emptyFallback = nextFallback;
-      const kept = new Uint8Array(previousRows.length);
-      for (const from of reuse) {
-        if (from !== -1) kept[from] = 1;
+      if (prevLen > 0) {
+        const kept = reuse !== null ? new Uint8Array(prevLen) : null;
+        if (kept !== null && reuse !== null) {
+          for (let i = 0; i < n; i += 1) {
+            const from = reuse[i] as number;
+            if (from !== -1) kept[from] = 1;
+          }
+        }
+        for (let from = 0; from < prevLen; from += 1) {
+          if (kept === null || kept[from] !== 1)
+            disposeCollecting((previousRows[from] as Row<T, U>).owner, failures);
+        }
+        if (reuse !== null) {
+          for (let position = 0; position < n; position += 1) {
+            if ((reuse[position] as number) === -1) continue;
+            const row = nextRows[position] as Row<T, U>;
+            const item = items[position] as T;
+            if (row.index !== position) row.setIndex(position);
+            if (!Object.is(row.value, item)) row.setItem(item);
+          }
+        }
       }
-      previousRows.forEach((row, from) => {
-        if (kept[from] !== 1) disposeCollecting(row.dispose, failures);
-      });
       if (previousFallback !== undefined && previousFallback !== nextFallback) {
-        disposeCollecting(previousFallback.dispose, failures);
-      }
-      for (const stage of staged) {
-        if (stage.fresh) continue;
-        const row = stage.row;
-        if (row.index !== stage.position) row.setIndex(stage.position);
-        if (!Object.is(row.item, stage.item)) row.setItem(stage.item);
+        disposeCollecting(previousFallback.owner, failures);
       }
       throwFailures(failures);
-      if (nextFallback !== undefined) return [nextFallback.value];
-      return rows.map((row) => row.value);
+      return nextFallback !== undefined ? [nextFallback.value] : out;
     },
     // The row callbacks build children (components, refs, directives): setup may write signals.
     { lazy: true, allowWrites: true },
@@ -302,41 +352,13 @@ function listItems<T>(value: readonly T[] | null | undefined | false): readonly 
   return value === null || value === undefined || value === false ? [] : value;
 }
 
-/** Computes each item's reuse key. Keyed lists flag later copies of a key and warn once. */
-function toEntries<T>(items: readonly T[], keying: Keying<T>): Entry<T>[] {
-  const entries: Entry<T>[] = [];
-  const seen = new Set<unknown>();
-  let duplicate = false;
-  for (const [position, item] of items.entries()) {
-    const key = keying.keyOf(item, position);
-    let first = true;
-    if (keying.distinct) {
-      if (seen.has(key)) {
-        first = false;
-        duplicate = true;
-      } else {
-        seen.add(key);
-      }
-    }
-    entries.push({ item, key, first });
-  }
-  if (duplicate) warn("EACH_KEY_DUPLICATE");
-  return entries;
-}
-
 /** Keys compare like `Map` keys: `NaN` matches `NaN`. */
 function sameKey(a: unknown, b: unknown): boolean {
   return a === b || (Number.isNaN(a) && Number.isNaN(b));
 }
 
-function canReuse<T, U>(row: Row<T, U> | undefined, entry: Entry<T> | undefined): boolean {
-  return (
-    row !== undefined &&
-    entry !== undefined &&
-    row.first &&
-    entry.first &&
-    sameKey(row.key, entry.key)
-  );
+function canReuse<T, U>(row: Row<T, U> | undefined, key: unknown, first: boolean): boolean {
+  return row?.first === true && first && sameKey(row.key, key);
 }
 
 /**
@@ -345,18 +367,30 @@ function canReuse<T, U>(row: Row<T, U> | undefined, entry: Entry<T> | undefined)
  * is matched through a Map from key to the chain of old positions with that key (earliest first),
  * so the whole pass is linear on average. Iterative throughout.
  */
-function matchRows<T, U>(old: readonly Row<T, U>[], next: readonly Entry<T>[]): Int32Array {
+function matchRows<T, U>(
+  old: readonly Row<T, U>[],
+  keys: readonly unknown[],
+  dups: Uint8Array | null,
+): Int32Array {
   const m = old.length;
-  const n = next.length;
+  const n = keys.length;
   const reuse = new Int32Array(n).fill(-1);
   let start = 0;
-  while (start < m && start < n && canReuse(old[start], next[start])) {
+  while (
+    start < m &&
+    start < n &&
+    canReuse(old[start], keys[start], dups === null || dups[start] === 0)
+  ) {
     reuse[start] = start;
     start += 1;
   }
   let oldEnd = m - 1;
   let newEnd = n - 1;
-  while (oldEnd >= start && newEnd >= start && canReuse(old[oldEnd], next[newEnd])) {
+  while (
+    oldEnd >= start &&
+    newEnd >= start &&
+    canReuse(old[oldEnd], keys[newEnd], dups === null || dups[newEnd] === 0)
+  ) {
     reuse[newEnd] = oldEnd;
     oldEnd -= 1;
     newEnd -= 1;
@@ -372,19 +406,42 @@ function matchRows<T, U>(old: readonly Row<T, U>[], next: readonly Entry<T>[]): 
     heads.set(row.key, i);
   }
   for (let j = start; j <= newEnd; j += 1) {
-    const entry = next[j];
-    if (entry === undefined || !entry.first) continue;
-    const head = heads.get(entry.key);
+    if (dups !== null && dups[j] !== 0) continue;
+    const head = heads.get(keys[j]);
     if (head === undefined || head === -1) continue;
     reuse[j] = head;
-    heads.set(entry.key, chain[head] ?? -1);
+    heads.set(keys[j], chain[head] ?? -1);
   }
   return reuse;
 }
 
+/** Runs `fn` inside a fresh owner attached to `holder`, cleaning up on throw or self-disposal. */
+function runOwned<R>(holder: Owner, fn: (owner: Owner) => R): R {
+  const owner = new Owner(holder);
+  try {
+    const value = runInScope({ owner, listener: null }, () => fn(owner));
+    if (owner.disposed) {
+      disposeOwner(owner);
+      owner.runCleanups();
+    }
+    return value;
+  } catch (error) {
+    try {
+      disposeOwner(owner);
+    } catch (cleanupError) {
+      throw new AggregateError(
+        [error, cleanupError],
+        __DEV__ ? "The root body threw and so did its disposal." : "SHADOW_ROOT_ERRORS",
+      );
+    }
+    throw error;
+  }
+}
+
 /**
- * Creates one row in its own root under the holder. The row exists before `build` runs, so a read of `item()` or
- * `index()` during the build sees the final values. The root is detached from the memo on purpose.
+ * Creates one row in its own owner under the holder. The row exists before `build` runs, so a read
+ * of `item()` or `index()` during the build sees the final values. The owner is detached from the
+ * memo on purpose.
  */
 function openRow<T, U>(
   holder: Owner,
@@ -392,31 +449,26 @@ function openRow<T, U>(
   first: boolean,
   item: T,
   index: number,
-  build: (item: T, readItem: () => T, readIndex: () => number) => U,
+  build: (row: Row<T, U>) => U,
 ): Row<T, U> {
   const row = new Row<T, U>(key, first, item, index);
-  const readItem = (): T => row.readItem();
-  const readIndex = (): number => row.readIndex();
-  runWithOwner(holder, () =>
-    createRoot((dispose) => {
-      row.dispose = dispose;
-      row.value = untrack(() => build(item, readItem, readIndex));
-    }),
-  );
+  row.mapped = runOwned(holder, (owner) => {
+    row.owner = owner;
+    return build(row);
+  });
   return row;
 }
 
-/** Creates the empty-list row in its own root under the holder. */
+/** Creates the empty-list row in its own owner under the holder. */
 function openFallback<U>(holder: Owner, fallback: () => U): Fallback<U> {
-  return runWithOwner(holder, () =>
-    createRoot((dispose) => ({ value: untrack(fallback), dispose })),
-  );
+  return runOwned(holder, (owner) => ({ value: fallback(), owner }));
 }
 
-/** Disposes one row root. A throwing cleanup is collected so that the other rows still go. */
-function disposeCollecting(dispose: () => void, failures: unknown[]): void {
+/** Disposes one row owner. A throwing cleanup is collected so that the other rows still go. */
+function disposeCollecting(owner: Owner | null, failures: unknown[]): void {
+  if (owner === null) return;
   try {
-    dispose();
+    disposeOwner(owner);
   } catch (error) {
     failures.push(error);
   }

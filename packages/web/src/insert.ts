@@ -33,10 +33,11 @@ export interface Region {
   owner?: Owner | null;
   nodes: Node[];
   /**
-   * Text nodes this region created or adopted; only these may be reused by string updates. Null for none, the node
-   * itself for one (the usual region: a single dynamic text), a Set for more, so most regions allocate no Set.
+   * Text nodes this region created or adopted; only these may be reused by string updates. Null for none, a
+   * string when a sole-element `textContent` write hasn't needed a Text JS wrapper yet, the Text node itself
+   * for one, or a Set for more, so most regions allocate neither a Set nor a node array.
    */
-  texts: Text | Set<Text> | null;
+  texts: string | Text | Set<Text> | null;
   /**
    * Development only: the server nodes a hydration pass handed this region, kept until its first
    * commit compares their text with the value (`checkClaimedText`).
@@ -44,12 +45,27 @@ export interface Region {
   claimed?: readonly Node[] | undefined;
 }
 
-/** The newest reactive unanchored region of each parent: the one the next such region may have to give an anchor. */
-const tails = new WeakMap<Node, Region>();
+/** Shared empty node list; never mutated in place. */
+const EMPTY_NODES: Node[] = [];
+
+/** Private symbol storing the newest reactive unanchored region on its parent. */
+const TAIL = Symbol();
+
+interface TailHost extends Node {
+  [TAIL]?: Region;
+}
+
+/** Materializes a sole-element `textContent` write into `region.nodes`/`region.texts` before general ops. */
+function adoptText(region: Region): void {
+  if (typeof region.texts !== "string") return;
+  const first = region.parent.firstChild;
+  region.texts = first !== null && first.nodeType === 3 ? (first as Text) : null;
+  if (region.texts !== null) region.nodes = [region.texts];
+}
 
 /** The document a node belongs to (a Document is its own document). */
 function documentOf(node: Node): Document {
-  return node instanceof Document ? node : (node.ownerDocument ?? document);
+  return node.ownerDocument ?? (node.nodeType === 9 ? (node as Document) : document);
 }
 
 /** True when the region created or adopted `node`. */
@@ -63,7 +79,7 @@ function addText(region: Region, text: Text): void {
   const texts = region.texts;
   if (texts === null) region.texts = text;
   else if (texts instanceof Set) texts.add(text);
-  else if (texts !== text) region.texts = new Set([texts, text]);
+  else if (texts !== text) region.texts = new Set([texts as Text, text]);
 }
 
 /** Forgets the Text nodes of the region that are not in `keep`. */
@@ -75,7 +91,7 @@ function pruneTexts(region: Region, keep: readonly Node[]): void {
     for (const text of texts) {
       if (!kept.has(text)) texts.delete(text);
     }
-  } else if (!keep.includes(texts)) region.texts = null;
+  } else if (!keep.includes(texts as Text)) region.texts = null;
 }
 
 /**
@@ -102,28 +118,8 @@ function flatten(root: unknown, call?: (fn: () => unknown) => unknown): Part[] {
   return parts;
 }
 
-/** Text nodes the region currently owns, keyed by their data, for reuse by equal strings. */
-function reusablePool(region: Region): Map<string, Text[]> {
-  const pool = new Map<string, Text[]>();
-  for (const node of region.nodes) {
-    if (!(node instanceof Text) || !ownsText(region, node)) continue;
-    const list = pool.get(node.data);
-    if (list === undefined) pool.set(node.data, [node]);
-    else list.push(node);
-  }
-  return pool;
-}
-
 /** Turns parts into the nodes the region should hold, reusing its own Text nodes where possible. */
 function materialize(region: Region, parts: readonly Part[]): Node[] {
-  const only = parts.length === 1 ? parts[0] : undefined;
-  if (typeof only === "string") {
-    const current = region.nodes.length === 1 ? region.nodes[0] : undefined;
-    if (current instanceof Text && ownsText(region, current)) {
-      if (current.data !== only) current.data = only;
-      return [current];
-    }
-  }
   // Sized to the parts: `[]` and `push` would reserve room for sixteen nodes in every dynamic child (a row has two).
   const nodes: Node[] = new Array<Node>(parts.length);
   let count = 0;
@@ -131,9 +127,17 @@ function materialize(region: Region, parts: readonly Part[]): Node[] {
   let pool: Map<string, Text[]> | undefined;
   for (const part of parts) {
     if (typeof part === "string") {
-      pool ??= reusablePool(region);
-      const reused = pool.get(part)?.pop();
-      let text = reused;
+      if (pool === undefined) {
+        pool = new Map();
+        for (const node of region.nodes) {
+          if (node instanceof Text && ownsText(region, node)) {
+            const list = pool.get(node.data);
+            if (list === undefined) pool.set(node.data, [node]);
+            else list.push(node);
+          }
+        }
+      }
+      let text = pool.get(part)?.pop();
       if (text === undefined) {
         text = documentOf(region.parent).createTextNode(part);
         addText(region, text);
@@ -171,10 +175,9 @@ const commitWatchers = new WeakMap<Node, Set<() => void>>();
  * @internal
  */
 export function watchCommits(parent: Node, run: () => void): void {
-  const set = commitWatchers.get(parent) ?? new Set<() => void>();
-  commitWatchers.set(parent, set.add(run));
+  keepWatchingCommits(parent, run);
   onCleanup(() => {
-    set.delete(run);
+    commitWatchers.get(parent)?.delete(run);
   });
 }
 
@@ -184,61 +187,71 @@ export function watchCommits(parent: Node, run: () => void): void {
  * @internal
  */
 export function keepWatchingCommits(parent: Node, run: () => void): void {
-  commitWatchers.set(parent, (commitWatchers.get(parent) ?? new Set<() => void>()).add(run));
+  let set = commitWatchers.get(parent);
+  if (set === undefined) {
+    set = new Set();
+    commitWatchers.set(parent, set);
+  }
+  set.add(run);
 }
 
-/** Applies a flattened value to a region. */
+function notifyCommits(node: Node): void {
+  const set = commitWatchers.get(node);
+  if (set !== undefined) for (const run of set) run();
+}
+
+/** Applies a flattened value to a region and notifies commit watchers. */
 function commit(region: Region, parts: readonly Part[]): void {
   if (__DEV__ && region.claimed !== undefined) {
     // Only the first commit of a claimed region is compared; later changes are ordinary updates.
     checkClaimedText(region.claimed, parts);
     region.claimed = undefined;
   }
-  // Makes the DOM show the new nodes for this region.
+  adoptText(region);
   const next = materialize(region, parts);
   const parent = region.parent;
-  const attached = region.nodes.filter((node) => node.parentNode === parent);
+  const prev = region.nodes;
+  const attached = prev.length === 0 ? prev : prev.filter((node) => node.parentNode === parent);
   const first = attached[0];
-  const end = endOf(region, attached.at(-1));
+  const end = endOf(region, attached.length > 0 ? attached[attached.length - 1] : undefined);
   if (next.length === 0 && first !== undefined) region.marker = first.previousSibling;
   reconcileNodes(parent, attached, next, end);
   region.nodes = next;
   pruneTexts(region, next);
-  commitWatchers.get(parent)?.forEach((run) => {
-    run();
-  });
+  notifyCommits(parent);
   // The options of an optgroup are the select's options.
-  if (parent.nodeName === "OPTGROUP" && parent.parentNode !== null) {
-    commitWatchers.get(parent.parentNode)?.forEach((run) => {
-      run();
-    });
-  }
+  if (parent.nodeName === "OPTGROUP" && parent.parentNode !== null)
+    notifyCommits(parent.parentNode);
 }
 
 /**
- * Applies a resolved value to a region. A string or number is the common case (a dynamic text): when the region
- * already shows its own Text node only the data is rewritten, and an empty region gets one new Text node, with none of
- * the flattening and reconciling a general value needs.
+ * Applies a resolved value to a region. Fast-paths single dynamic text (string/number), using
+ * `textContent` for an empty sole-child Element to avoid allocating a Text JS wrapper or node array,
+ * and falling back to flatten + materialize otherwise.
  */
 function commitValue(region: Region, raw: unknown): void {
-  if ((typeof raw === "string" || typeof raw === "number") && !(__DEV__ && region.claimed)) {
-    const nodes = region.nodes;
+  if (!(__DEV__ && region.claimed) && (typeof raw === "string" || typeof raw === "number")) {
+    const parent = region.parent;
     const text = String(raw);
+    if (typeof region.texts === "string") {
+      if (text === region.texts) return;
+      adoptText(region);
+    }
+    const nodes = region.nodes;
     if (nodes.length === 1) {
-      const current = nodes[0];
-      if (
-        current instanceof Text &&
-        current.parentNode === region.parent &&
-        ownsText(region, current)
-      ) {
-        if (current.data !== text) current.data = text;
+      const current = nodes[0] as Node;
+      if (current.parentNode === parent && ownsText(region, current)) {
+        if ((current as Text).data !== text) (current as Text).data = text;
         return;
       }
-    } else if (nodes.length === 0) {
-      const created = documentOf(region.parent).createTextNode(text);
-      addText(region, created);
-      region.parent.insertBefore(created, endOf(region, undefined));
-      region.nodes = [created];
+    } else if (
+      nodes.length === 0 &&
+      region.anchor === null &&
+      parent.nodeType === 1 &&
+      parent.firstChild === null
+    ) {
+      parent.textContent = text;
+      region.texts = text;
       return;
     }
   }
@@ -252,46 +265,41 @@ function commitValue(region: Region, raw: unknown): void {
  */
 export function createRegion(parent: Node, anchorNode: Node | null, initial: unknown): Region {
   // The nodes of `initial` (already in the parent) that the region adopts as its current content.
-  const nodes: Node[] = [];
+  let nodes: Node[] = EMPTY_NODES;
+  const region: Region = {
+    parent,
+    anchor: anchorNode,
+    marker: null,
+    owner: null,
+    nodes,
+    texts: null,
+  };
   if (initial !== undefined) {
+    nodes = [];
     const seen = new Set<Node>();
     for (const part of flatten(initial)) {
       if (typeof part === "string" || seen.has(part) || part.parentNode !== parent) continue;
       seen.add(part);
       nodes.push(part);
+      if (part instanceof Text) addText(region, part);
     }
+    region.nodes = nodes;
   }
-  const marker = nodes.length > 0 ? (nodes[0] as Node).previousSibling : parent.lastChild;
-  const region: Region = {
-    parent,
-    anchor: anchorNode,
-    marker,
-    nodes,
-    texts: null,
-  };
-  for (const node of nodes) if (node instanceof Text) addText(region, node);
+  region.marker = nodes.length > 0 ? (nodes[0] as Node).previousSibling : parent.lastChild;
   // A region that adopts server nodes during a hydration pass is checked against its first commit.
   if (__DEV__ && initial !== undefined && claims.current.isClaiming()) region.claimed = nodes;
   return region;
 }
 
-/**
- * Called for a region that keeps changing and has no anchor. When the previous such region of the parent is alive
- * and ends exactly where this one starts, that region gets an empty Text node there as its anchor. Its content then
- * always goes before that node, and this region's marker is the node, so no region has a marker that a sibling
- * region can replace: the order of the calls holds however the regions change. A region with static content
- * between it and this one needs nothing, because its marker and its end are the static nodes. (A function of its
- * own, so the cleanup it registers holds nothing but the anchor: a closure made inside `bindRegion` would keep
- * the regions of that call alive as long as the parent's owner.)
- */
 function linkRegion(region: Region): void {
-  const parent = region.parent;
-  const tail = tails.get(parent);
+  const parent = region.parent as TailHost;
+  const tail = parent[TAIL];
   region.owner = currentOwner();
-  tails.set(parent, region);
+  parent[TAIL] = region;
+  if (tail === undefined || tail.owner?.disposed) return;
+  adoptText(tail);
   const start = region.nodes[0] ?? null;
-  if (tail === undefined || tail.owner?.disposed || endOf(tail, tail.nodes.at(-1)) !== start)
-    return;
+  if (endOf(tail, tail.nodes.at(-1)) !== start) return;
   const text = anchor(parent, start);
   tail.anchor = region.marker = text;
   // The anchor is the tail's alone and goes with it, so a region replaced by another one over and over adds
@@ -310,8 +318,7 @@ function containsFunction(root: unknown): boolean {
   const stack: unknown[][] = [root];
   const seen = new Set<unknown[]>([root]);
   while (stack.length > 0) {
-    const frame = stack.pop() as unknown[];
-    for (const item of frame) {
+    for (const item of stack.pop() as unknown[]) {
       if (typeof item === "function") return true;
       if (Array.isArray(item) && !seen.has(item)) {
         seen.add(item);
@@ -334,25 +341,17 @@ export function bindRegion(region: Region, value: unknown, ordered?: boolean): u
     commitValue(region, value);
     return value instanceof DocumentFragment ? [...region.nodes] : value;
   }
-  let latest: unknown;
   if (ordered === true) linkRegion(region);
   const accessor = typeof value === "function" ? (value as () => unknown) : () => value;
-  // Every accessor met while resolving the result is evaluated by a memo of its own, kept between
-  // runs. An accessor that builds components (`() => show() ? <Late /> : null`) then runs again
-  // only when what it reads changes, not whenever something it returned (the component's own
-  // accessor, reading its own data) does.
-  // Two stages. The outer effect runs the expression and tracks only what the expression itself
-  // reads. When the result holds accessors (a component returned one, or `props.children` did),
-  // a nested effect resolves them, so a change inside the result re-renders the result but never
-  // re-runs the expression: re-running `() => props.children` would build the child components
-  // again, discarding their state.
-  useRenderEffect(accessor, (raw) => {
-    latest = raw;
-    if (containsFunction(raw)) {
-      // One memo per accessor function, owned by this effect (the effect that evaluates the region's expression,
-      // so a new result drops them all; the effect that resolves the result runs many times and must not own
-      // them). The memos of accessors the last run did not meet are disposed, which bounds the cache by what the
-      // region currently shows.
+  return createComputation({
+    kind: "effect",
+    fn: accessor,
+    render: true,
+    apply: (raw) => {
+      if (!containsFunction(raw)) {
+        commitValue(region, raw);
+        return;
+      }
       const owner = currentOwner();
       const memos = new Map<() => unknown, ComputationNode>();
       let touched = new Set<() => unknown>();
@@ -381,11 +380,8 @@ export function bindRegion(region: Region, value: unknown, ordered?: boolean): u
           commit(region, parts);
         },
       );
-    } else {
-      commitValue(region, raw);
-    }
-  });
-  return latest;
+    },
+  }).value;
 }
 
 /**
@@ -399,6 +395,7 @@ export function bindRegion(region: Region, value: unknown, ordered?: boolean): u
  * @internal
  */
 export function moveRegion(region: Region, parent: Node, move: (node: Node) => void): void {
+  adoptText(region);
   const attached = region.nodes.filter((node) => node.parentNode === region.parent);
   // A move that is not in place (appendChild) blurs a focused input: it gets the focus back.
   keepFocus(region.parent, () => {
@@ -415,10 +412,11 @@ export function moveRegion(region: Region, parent: Node, move: (node: Node) => v
  * @internal
  */
 export function removeRegion(region: Region): void {
+  adoptText(region);
   for (const node of region.nodes) {
     if (node.parentNode === region.parent) region.parent.removeChild(node);
   }
-  region.nodes = [];
+  region.nodes = EMPTY_NODES;
   region.texts = null;
 }
 

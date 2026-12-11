@@ -844,17 +844,30 @@ pub fn derive_locals<'a>(
         }
 
         // 4. Declaration rewrites.
-        let render = |reference_edits: &[Edit], start: usize, end: usize| -> Rope {
-            splice(
-                source,
-                start,
-                end,
-                reference_edits
-                    .iter()
-                    .filter(|edit| edit.start >= start && edit.end <= end),
-            )
+        // Group candidates by declarator and sort reference edits by start so step 4 is O((N + M) log M).
+        let mut by_declarator: FxHashMap<NodeIx, Vec<usize>> = FxHashMap::default();
+        for &index in &by_name {
+            by_declarator
+                .entry(candidates[index].declarator)
+                .or_default()
+                .push(index);
+        }
+        let mut sorted_refs: Vec<&Edit> = reference_edits.iter().collect();
+        sorted_refs.sort_by_key(|edit| edit.start);
+        let render = |sorted_refs: &[&Edit], start: usize, end: usize| -> Rope {
+            let lo = sorted_refs.partition_point(|edit| edit.start < start);
+            let mut inside = Vec::new();
+            for &edit in &sorted_refs[lo..] {
+                if edit.start > end {
+                    break;
+                }
+                if edit.end <= end {
+                    inside.push(edit);
+                }
+            }
+            splice(source, start, end, inside)
         };
-        let emit_derived = |candidate: &Candidate<'a>, reference_edits: &[Edit]| -> Option<Rope> {
+        let emit_derived = |candidate: &Candidate<'a>, sorted_refs: &[&Edit]| -> Option<Rope> {
             let out = Rope::new(tree.start(candidate.declarator) as usize);
             if !wrapped.contains(candidate.name) {
                 let props = candidate.from_props.as_ref()?;
@@ -864,7 +877,7 @@ pub fn derive_locals<'a>(
                     None => out.write(&format!("{} = {access}", candidate.name)),
                     Some(fallback) => {
                         let text = render(
-                            reference_edits,
+                            sorted_refs,
                             tree.start(fallback) as usize,
                             tree.end(fallback) as usize,
                         );
@@ -880,7 +893,7 @@ pub fn derive_locals<'a>(
                     None => out.write(&format!("{} = _$derived(() => {access})", candidate.name)),
                     Some(fallback) => {
                         let default = render(
-                            reference_edits,
+                            sorted_refs,
                             tree.start(fallback) as usize,
                             tree.end(fallback) as usize,
                         );
@@ -895,7 +908,7 @@ pub fn derive_locals<'a>(
             }
             let init = candidate.init?;
             let text = render(
-                reference_edits,
+                sorted_refs,
                 tree.start(init) as usize,
                 tree.end(init) as usize,
             );
@@ -914,14 +927,13 @@ pub fn derive_locals<'a>(
             if handled.contains(&candidate.declarator) {
                 continue;
             }
-            let siblings: Vec<&Candidate<'a>> = by_name
+            let sibling_indices = by_declarator
+                .get(&candidate.declarator)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let parts: Vec<Option<Rope>> = sibling_indices
                 .iter()
-                .map(|&i| &candidates[i])
-                .filter(|c| c.declarator == candidate.declarator)
-                .collect();
-            let parts: Vec<Option<Rope>> = siblings
-                .iter()
-                .map(|c| emit_derived(c, &reference_edits))
+                .map(|&i| emit_derived(&candidates[i], &sorted_refs))
                 .collect();
             if parts.iter().all(Option::is_none) {
                 continue;
@@ -946,11 +958,12 @@ pub fn derive_locals<'a>(
 
         // 5. Destructured parameter: becomes `_$props`, declarations are inserted at the body start.
         if let Some((pattern, text)) = param_pattern {
-            let declarations: Vec<Rope> = by_name
+            let declarations: Vec<Rope> = by_declarator
+                .get(&pattern)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
                 .iter()
-                .map(|&i| &candidates[i])
-                .filter(|c| c.declarator == pattern)
-                .filter_map(|c| emit_derived(c, &reference_edits))
+                .filter_map(|&i| emit_derived(&candidates[i], &sorted_refs))
                 .collect();
             structural.push(Edit::rope(
                 tree.start(pattern) as usize,
@@ -996,12 +1009,30 @@ pub fn derive_locals<'a>(
     }
 
     // Reference edits that sit inside a structural edit were already rendered into it.
+    // Sort non-empty structural spans once and binary-search each reference edit in O(log S).
+    let mut spans: Vec<(usize, usize)> = structural
+        .iter()
+        .filter(|s| s.start != s.end)
+        .map(|s| (s.start, s.end))
+        .collect();
+    spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut()
+            && start < last.1
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+        } else {
+            merged.push((start, end));
+        }
+    }
     let outside: Vec<&Edit> = reference_edits
         .iter()
         .filter(|edit| {
-            !structural
-                .iter()
-                .any(|s| edit.start >= s.start && edit.end <= s.end && s.start != s.end)
+            let lo = merged.partition_point(|&(start, _)| start <= edit.start);
+            lo == 0 || edit.end > merged[lo - 1].1
         })
         .collect();
     let import_line = format!(

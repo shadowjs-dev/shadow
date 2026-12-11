@@ -28,32 +28,32 @@ export type ContextMap = Record<symbol, unknown>;
  * @since 1.0.0
  */
 export class Owner {
-  // Fields the constructor assigns are `declare`d: a plain field would also emit an empty initializer
-  // (`parent;`) that every bundle carries.
+  // All fields are `declare`d and initialized in the constructor: class-field initializers emit
+  // per-field [[DefineOwnProperty]] setup in every bundle and cost more bytes and time.
   /** The owner this node was created under, or null for a root. Kept after disposal. */
   declare parent: Owner | null;
   /** The newest child that is still alive, or null when there is none. */
-  lastChild: Owner | null = null;
+  declare lastChild: Owner | null;
   /** The next older sibling that is still alive, or null. */
-  prevSibling: Owner | null = null;
+  declare prevSibling: Owner | null;
   /** The next newer sibling that is still alive, or null. */
-  nextSibling: Owner | null = null;
+  declare nextSibling: Owner | null;
   /**
    * The cleanups registered with `addCleanup` or `onCleanup`: null for none, a function for one, an
    * array (oldest first) for several. Emptied when they run.
    */
-  cleanups: Cleanup | Cleanup[] | null = null;
+  declare cleanups: Cleanup | Cleanup[] | null;
   /** The context values this node sees: inherited from the parent at creation, null for a root. */
   declare context: ContextMap | null;
   /**
    * The handlers registered with `onError` or `catchError`, oldest first (they are tried newest
    * first), or null for none. A computation clears them before each run.
    */
-  errorHandlers: ErrorHandler[] | null = null;
+  declare errorHandlers: ErrorHandler[] | null;
   /** Number of children ever created; gives each child a stable index for useId(). */
-  childCount = 0;
+  declare childCount: number;
   /** Number of ids useId() has handed out from this owner. */
-  idCount = 0;
+  declare idCount: number;
   /** Position among the parent's children, assigned at creation. */
   declare index: number;
   /** Distance from the root: 0 for a root, the parent's depth plus one otherwise. */
@@ -63,23 +63,21 @@ export class Owner {
    * builds the ids below it from this prefix instead of the owner path.
    * @default undefined
    */
-  // A real field, not `declare`d: the renderer sets it only on component owners, and an owner shape that
-  // already holds it keeps every owner on one hidden class.
-  idPrefix: string | undefined;
+  declare idPrefix: string | undefined;
   /** True once the node has been disposed. */
-  disposed = false;
+  declare disposed: boolean;
   /**
    * While this returns true, user effects (and `onMount`) created below this owner wait: they do
    * not run until it returns false for the first time. Suspense sets it so the effects of content
    * that is still loading are held back. The read is tracked. A node starts with the gate of its
    * parent, so the nearest gate is the one on the owner an effect is created under.
    */
-  gate: (() => boolean) | null = null;
+  declare gate: (() => boolean) | null;
   /**
    * Number of pauses (Activity hidden) that cover this node. Inherited at creation, and changed for a
    * whole subtree by `pauseOwner`/`resumeOwner`. Above zero, effects wait and memos keep their value.
    */
-  pauses = 0;
+  declare pauses: number;
 
   /**
    * Creates an owner and links it as the newest child of `parent`. It inherits the parent's context
@@ -88,9 +86,18 @@ export class Owner {
    */
   constructor(parent: Owner | null) {
     this.parent = parent;
+    this.lastChild =
+      this.prevSibling =
+      this.nextSibling =
+      this.cleanups =
+      this.errorHandlers =
+        null;
+    this.childCount = this.idCount = 0;
+    this.idPrefix = undefined;
+    this.disposed = false;
     if (parent === null) {
-      this.context = null;
-      this.depth = this.index = 0;
+      this.context = this.gate = null;
+      this.depth = this.index = this.pauses = 0;
     } else {
       this.context = parent.context;
       this.depth = parent.depth + 1;
@@ -131,8 +138,7 @@ export class Owner {
       if (prev !== null) prev.nextSibling = next;
       if (next !== null) next.prevSibling = prev;
       else parent.lastChild = prev;
-      this.prevSibling = null;
-      this.nextSibling = null;
+      this.prevSibling = this.nextSibling = null;
     }
     this.release?.();
     // A computation reports itself with its own event (it is the only subclass, and only it has a kind).

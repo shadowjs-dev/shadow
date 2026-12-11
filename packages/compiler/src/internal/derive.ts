@@ -492,13 +492,33 @@ export function deriveLocals(source: string, program: AstNode, importFrom: strin
     }
 
     // 4. Declaration rewrites.
-    const render = (start: number, end: number): Rope =>
-      splice(
-        source,
-        start,
-        end,
-        referenceEdits.filter((e) => e.start >= start && e.end <= end),
-      );
+    // Index candidates by declarator and sort reference edits by start so step 4 is O((N + M) log M).
+    const byDeclarator = new Map<AstNode, Candidate[]>();
+    for (const candidate of byName.values()) {
+      let group = byDeclarator.get(candidate.declarator);
+      if (group === undefined) {
+        group = [];
+        byDeclarator.set(candidate.declarator, group);
+      }
+      group.push(candidate);
+    }
+    const sortedRefs = [...referenceEdits].sort((a, b) => a.start - b.start);
+    const render = (start: number, end: number): Rope => {
+      let lo = 0;
+      let hi = sortedRefs.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if ((sortedRefs[mid] as Edit).start < start) lo = mid + 1;
+        else hi = mid;
+      }
+      const inside: Edit[] = [];
+      for (let i = lo; i < sortedRefs.length; i += 1) {
+        const edit = sortedRefs[i] as Edit;
+        if (edit.start > end) break;
+        if (edit.end <= end) inside.push(edit);
+      }
+      return splice(source, start, end, inside);
+    };
     const emitDerived = (candidate: Candidate): Rope | undefined => {
       const out = new Rope(candidate.declarator.start);
       if (!wrapped.has(candidate.name)) {
@@ -534,7 +554,7 @@ export function deriveLocals(source: string, program: AstNode, importFrom: strin
     for (const candidate of byName.values()) {
       if (candidate.declarator === param) continue;
       if (handled.has(candidate.declarator)) continue;
-      const siblings = [...byName.values()].filter((c) => c.declarator === candidate.declarator);
+      const siblings = byDeclarator.get(candidate.declarator) ?? [];
       const parts = siblings.map(emitDerived);
       if (parts.every((part) => part === undefined)) continue;
       if (candidate.fromProps !== undefined) {
@@ -561,9 +581,7 @@ export function deriveLocals(source: string, program: AstNode, importFrom: strin
 
     // 5. Destructured parameter: becomes `_$props`, declarations are inserted at the body start.
     if (paramPatternEdit !== undefined) {
-      const derivedFromParam = [...byName.values()].filter(
-        (c) => c.declarator === paramPatternEdit.replace,
-      );
+      const derivedFromParam = byDeclarator.get(paramPatternEdit.replace) ?? [];
       const declarations = derivedFromParam
         .map(emitDerived)
         .filter((p): p is Rope => p !== undefined);
@@ -602,10 +620,32 @@ export function deriveLocals(source: string, program: AstNode, importFrom: strin
   }
 
   // Reference edits that sit inside a structural edit were already rendered into it.
-  const outside = referenceEdits.filter(
-    (edit) =>
-      !structural.some((s) => edit.start >= s.start && edit.end <= s.end && !(s.start === s.end)),
-  );
+  // Sort non-empty structural spans once and binary-search each reference edit in O(log S).
+  const spans = structural
+    .filter((s) => s.start !== s.end)
+    .sort((a, b) => a.start - b.start || b.end - a.end);
+  const mergedStarts: number[] = [];
+  const mergedEnds: number[] = [];
+  for (let i = 0; i < spans.length; i += 1) {
+    const s = spans[i] as Edit;
+    const last = mergedStarts.length - 1;
+    if (last >= 0 && s.start < (mergedEnds[last] as number)) {
+      if (s.end > (mergedEnds[last] as number)) mergedEnds[last] = s.end;
+    } else {
+      mergedStarts.push(s.start);
+      mergedEnds.push(s.end);
+    }
+  }
+  const outside = referenceEdits.filter((edit) => {
+    let lo = 0;
+    let hi = mergedStarts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if ((mergedStarts[mid] as number) <= edit.start) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo === 0 || edit.end > (mergedEnds[lo - 1] as number);
+  });
   const importLine = `import { derived as _$derived } from ${JSON.stringify(importFrom)};\n`;
   const insertAt = leadingDirectivesEnd(source, program);
   // Every edit lies after the leading directives. The import is the first edit, so where another
