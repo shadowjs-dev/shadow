@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.4.0
+
+### Changed
+
+- `untrack` swaps one register instead of two and takes less code. It is also exported from `@shadow-js/core/extend`.
+- The reactive graph does less work for the same result, counted in CPU instructions against 1.3.0: creating and disposing effects 30% less, one signal waking 10,000 effects 26% less, small diamonds 26% less, a memo whose value did not change 49% less, effects that change what they read 34% less.
+- A long list of readers, and the scratch space of a very deep refresh, give their memory back once they are short again (`[EDGE-GC-1]` to `[EDGE-GC-3]`).
+- Stores: an effect or memo that reads a whole list costs 30% fewer CPU instructions per run. A read finds its tracking record without a lookup, and a list whose elements are ordinary data is checked once instead of on every read (`[CORE-STORE-LIST-1]` to `[CORE-STORE-LIST-6]`).
+
+### Fixed
+
+- `startTransition`: an urgent write reaches the effects below a memo that a transition had already made stale. They waited for the transition, and showed the old value until it ran (`[G-8c]`, `[TR-30]`, `[TR-31]`).
+- A memo that writes one of its own sources (`allowWrites`) gives its readers the value it settles on (`[G-19]`), and one that never settles no longer keeps them from running again (`[G-19b]`).
+- After the loop guard stopped an endless loop (`INFINITE_LOOP`), the effects it dropped run again at the next write instead of never.
+- `mergeProps` follows a source that is itself a view with changing keys, such as the result of another `mergeProps` with a function source (`[PROP-40]`).
+- Stores: `Object.hasOwn(store, key)` is tracked, as `key in store` is (`[STORE-60]`).
+- `reconcile`: an object the store holds in two places is no longer overwritten with the data of one of them when the new data differs between the two (`[REC-20]` to `[REC-22]`).
+- `useResource` on the server: a resource with an `initialValue` is fetched once by `renderToStringAsync`, not once per pass, and its unused value is not sent to the browser. With `deferStream` it no longer fails the stream with `SSR_BOUNDARY_WATERFALL` (`[SSR-INIT-1]`, `[SSR-INIT-2]`).
 ## 1.3.0
 
 ### Changed

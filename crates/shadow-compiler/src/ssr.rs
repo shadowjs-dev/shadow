@@ -1,5 +1,7 @@
 //! Code generation for the `ssr` target: server strings with hydration keys.
 
+use std::borrow::Cow;
+
 use crate::classify::contains_jsx;
 use crate::ctx::Ctx;
 use crate::dom::{RAW_TEXT_ELEMENTS, VOID_ELEMENTS, is_event_attribute};
@@ -53,10 +55,10 @@ const OBJECT_MEMBER_NAMES: &[&str] = &[
 ];
 
 /// The attribute a JSX name is written as in the markup.
-fn markup_name(name: &str, svg: bool) -> String {
+fn markup_name(name: &str, svg: bool) -> Cow<'_, str> {
     match name {
-        "defaultChecked" => "checked".to_string(),
-        "defaultValue" => "value".to_string(),
+        "defaultChecked" => Cow::Borrowed("checked"),
+        "defaultValue" => Cow::Borrowed("value"),
         _ => attribute_name(name, svg),
     }
 }
@@ -76,7 +78,7 @@ fn text_kind(element: &ElementIR) -> Option<TextKind> {
     if element.ns != Namespace::Html {
         return None;
     }
-    match element.tag.as_str() {
+    match element.tag.as_ref() {
         "script" | "style" => Some(TextKind::Raw),
         "title" | "textarea" => Some(TextKind::Escapable),
         _ => None,
@@ -383,7 +385,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
     fn serialize_attrs(&mut self, element: &ElementIR, parts: &mut Parts) -> Result<()> {
         if element.attrs.iter().any(|attr| match attr {
             Attr::Static { name, .. } | Attr::Expr { name, .. } => {
-                OBJECT_MEMBER_NAMES.contains(&name.as_str())
+                OBJECT_MEMBER_NAMES.contains(&name.as_ref())
             }
             Attr::Spread { .. } => false,
         }) {
@@ -485,7 +487,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
                         emit_style(self, parts, &mut style_done);
                         continue;
                     }
-                    if name == "innerHTML" || SKIPPED_PROPERTIES.contains(&name.as_str()) {
+                    if name == "innerHTML" || SKIPPED_PROPERTIES.contains(&name.as_ref()) {
                         continue;
                     }
                     if let Some(rest) = name.strip_prefix("attr:") {
@@ -498,14 +500,14 @@ impl<'t, 'a> Ctx<'t, 'a> {
                             json_string(rest),
                             expr.text
                         ));
-                    } else if BOOLEAN_PROPERTIES.contains(&name.as_str()) {
+                    } else if BOOLEAN_PROPERTIES.contains(&name.as_ref()) {
                         let call = self.reg.helper("ssrAttribute");
                         parts.hole(format!(
                             "{call}({}, {}, true)",
                             json_string(&markup_name(name, svg)),
                             expr.text
                         ));
-                    } else if VALUE_PROPERTIES.contains(&name.as_str()) {
+                    } else if VALUE_PROPERTIES.contains(&name.as_ref()) {
                         // A textarea's value is its content and a select's value marks its options
                         // (written with the children); a `value` attribute is ignored on both.
                         if element.tag != "textarea" && element.tag != "select" {
@@ -528,7 +530,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
     }
 
     fn serialize_children(&mut self, element: &ElementIR, parts: &mut Parts) -> Result<()> {
-        let raw = RAW_TEXT_ELEMENTS.contains(&element.tag.as_str());
+        let raw = RAW_TEXT_ELEMENTS.contains(&element.tag.as_ref());
         let kind = text_kind(element);
         for child in &element.children {
             match child {
@@ -589,6 +591,23 @@ impl<'t, 'a> Ctx<'t, 'a> {
         root: bool,
     ) -> Result<()> {
         let hydratable = self.hydratable;
+        for attr in &element.attrs {
+            match attr {
+                // What follows a spread is part of the props object, whose `children` are content on both
+                // targets.
+                Attr::Spread { .. } => break,
+                Attr::Static { name, start, .. } | Attr::Expr { name, start, .. }
+                    if name == "children" =>
+                {
+                    return fail_at(
+                        "CHILDREN_ATTRIBUTE",
+                        "Use JSX children, not a children attribute.",
+                        *start,
+                    );
+                }
+                _ => {}
+            }
+        }
         if element
             .attrs
             .iter()
@@ -630,7 +649,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
         }
         self.serialize_attrs(element, parts)?;
         parts.text(">");
-        if VOID_ELEMENTS.contains(&element.tag.as_str()) {
+        if VOID_ELEMENTS.contains(&element.tag.as_ref()) {
             if !element.children.is_empty() {
                 return fail_at(
                     "VOID_CHILDREN",

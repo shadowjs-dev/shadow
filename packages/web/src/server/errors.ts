@@ -17,7 +17,8 @@ export class SsrError extends Error {
 
 /**
  * A TypeError for input the renderer refuses: a value that could become unsafe markup, or a
- * malformed argument. Dev builds carry the detail; production builds keep the code.
+ * malformed argument. Dev builds carry the detail; production builds keep the code, so a caller passes the detail as
+ * `__DEV__ ? "..." : ""`: the text of an argument would stay in the production bundle.
  * @internal
  */
 export function invalid(code: string, detail: string): TypeError {

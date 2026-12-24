@@ -222,75 +222,134 @@ fn stage<T>(result: crate::error::Result<T>, text: &str) -> std::result::Result<
     })
 }
 
+/// What every pass needs to know about the module.
+struct Job<'a> {
+    source: &'a str,
+    options: &'a Options,
+    filename: &'a str,
+    /// Module the runtime helpers come from when the options do not name one.
+    runtime_default: &'static str,
+}
+
+/// How a pass over the text after the `useStore` cells ended.
+enum Step {
+    /// The module is compiled.
+    Done(Output),
+    /// Derived constants were rewritten: this text has to be parsed and compiled.
+    Derived(Rope),
+}
+
+fn unchanged(code: &str, transformed: bool) -> Output {
+    Output {
+        code: code.to_string(),
+        map: None,
+        transformed,
+    }
+}
+
 fn run(
     source: &str,
     options: &Options,
     filename: &str,
     rewrites: &mut Rewrites,
 ) -> std::result::Result<Output, StageFailure> {
-    let Rewrites { cells, derived } = rewrites;
-    let unchanged = |code: &str, transformed: bool| Output {
-        code: code.to_string(),
-        map: None,
-        transformed,
-    };
     // A module with no `useStore` and no `<` that could open JSX has nothing to rewrite.
     if !source.contains("useStore") && !has_jsx_hint(source) {
         return Ok(unchanged(source, false));
     }
-    let target = options.generate;
-    let runtime_default = if target == Target::Ssr {
-        "@shadow-js/web/server"
-    } else {
-        "@shadow-js/web"
+    let job = Job {
+        source,
+        options,
+        filename,
+        runtime_default: if options.generate == Target::Ssr {
+            "@shadow-js/web/server"
+        } else {
+            "@shadow-js/web"
+        },
     };
 
-    // Parse once. `useStore(<single value>)` calls become cell calls first; the rewrite runs on
-    // modules without JSX too, which is why it is reported through `transformed` on every path.
-    let first_allocator = Allocator::default();
-    let first = stage(parse_module(&first_allocator, source, filename), source)?;
-    let first_tree = Tree::build(&first.program);
-    if source.contains("useStore") {
-        *cells = rewrite_store_cells(source, &first.program, &first_tree);
-    }
-    let cells_changed = cells.is_some();
-    // The cell rewrite is rare: after it the module is parsed again.
-    let cells_allocator = Allocator::default();
-    let cells_parsed;
-    let cells_tree;
-    let (text0, program0, tree0): (&str, &Program<'_>, &Tree<'_>) = match &*cells {
-        Some(rope) => {
-            let code = rope.text();
-            cells_parsed = stage(parse_module(&cells_allocator, code, filename), code)?;
-            cells_tree = Tree::build(&cells_parsed.program);
-            (code, &cells_parsed.program, &cells_tree)
+    // A pass that rewrites the text makes the next one parse it again. Every parse uses the same arena, and nothing of
+    // an earlier parse outlives its pass: a large module needs the memory of one syntax tree, not of three.
+    let mut allocator = Allocator::default();
+    let derived = 'passes: {
+        // `useStore(<single value>)` calls become cell calls first; the rewrite runs on modules without JSX too, which
+        // is why it is reported through `transformed` on every path.
+        let cells = {
+            let parsed = stage(parse_module(&allocator, source, filename), source)?;
+            let tree = Tree::build(&parsed.program);
+            let cells = if source.contains("useStore") {
+                rewrite_store_cells(source, &parsed.program, &tree)
+            } else {
+                None
+            };
+            match cells {
+                Some(cells) => &*rewrites.cells.insert(cells),
+                None => match derive_or_generate(&job, source, None, &parsed.program, &tree)? {
+                    Step::Done(output) => return Ok(output),
+                    Step::Derived(rope) => break 'passes rope,
+                },
+            }
+        };
+        allocator.reset();
+        let text = cells.text();
+        let parsed = stage(parse_module(&allocator, text, filename), text)?;
+        let tree = Tree::build(&parsed.program);
+        match derive_or_generate(&job, text, Some(cells), &parsed.program, &tree)? {
+            Step::Done(output) => return Ok(output),
+            Step::Derived(rope) => rope,
         }
-        None => (source, &first.program, &first_tree),
     };
-    if !has_jsx_hint(text0)
-        || !(0..u32::try_from(tree0.len()).unwrap_or(0)).any(|i| tree0.ty(i).is_jsx())
+    let derived = &*rewrites.derived.insert(derived);
+    let cells = rewrites.cells.as_ref();
+    allocator.reset();
+    let input = derived.text();
+    let parsed = stage(parse_module(&allocator, input, filename), input)?;
+    let tree = Tree::build(&parsed.program);
+    generate(&job, input, cells, Some(derived), &parsed.program, &tree)
+}
+
+/// Rewrites the derived constants of `text` (the module after the `useStore` cells), or compiles it when there is none.
+fn derive_or_generate(
+    job: &Job<'_>,
+    text: &str,
+    cells: Option<&Rope>,
+    program: &Program<'_>,
+    tree: &Tree<'_>,
+) -> std::result::Result<Step, StageFailure> {
+    if !has_jsx_hint(text)
+        || !(0..u32::try_from(tree.len()).unwrap_or(0)).any(|i| tree.ty(i).is_jsx())
     {
-        return Ok(unchanged(text0, cells_changed));
+        return Ok(Step::Done(unchanged(text, cells.is_some())));
     }
-    if options.auto_reactive {
-        let import_from = options.module_name.as_deref().unwrap_or(runtime_default);
-        *derived = stage(derive_locals(text0, tree0, program0, import_from), text0)?;
-    }
-
-    // From here on `input` is the (possibly rewritten) text every node position refers to.
-    let second_allocator = Allocator::default();
-    let second;
-    let second_tree;
-    let (input, program, tree): (&str, &Program<'_>, &Tree<'_>) = match &*derived {
-        Some(rope) => {
-            let code = rope.text();
-            second = stage(parse_module(&second_allocator, code, filename), code)?;
-            second_tree = Tree::build(&second.program);
-            (code, &second.program, &second_tree)
+    if job.options.auto_reactive {
+        let import_from = job
+            .options
+            .module_name
+            .as_deref()
+            .unwrap_or(job.runtime_default);
+        if let Some(derived) = stage(derive_locals(text, tree, program, import_from), text)? {
+            return Ok(Step::Derived(derived));
         }
-        None => (text0, program0, tree0),
-    };
+    }
+    generate(job, text, cells, None, program, tree).map(Step::Done)
+}
 
+/// Compiles the JSX of `input`, the (possibly rewritten) text every node position refers to.
+fn generate(
+    job: &Job<'_>,
+    input: &str,
+    cells: Option<&Rope>,
+    derived: Option<&Rope>,
+    program: &Program<'_>,
+    tree: &Tree<'_>,
+) -> std::result::Result<Output, StageFailure> {
+    let &Job {
+        source,
+        options,
+        filename,
+        runtime_default,
+    } = job;
+    let target = options.generate;
     let mut taken: FxHashSet<String> = FxHashSet::default();
     let mut roots: Vec<crate::tree::NodeIx> = Vec::new();
     tree.walk(0, |node, _| {
@@ -309,7 +368,8 @@ fn run(
         true
     });
     if roots.is_empty() {
-        return Ok(unchanged(text0, cells_changed));
+        let text = cells.map_or(source, Rope::text);
+        return Ok(unchanged(text, cells.is_some()));
     }
 
     let module_name = options
@@ -369,7 +429,7 @@ fn run(
             magic.generate_map(Some(filename), false)
         } else {
             // The positions of the map are those of the rewritten text: trace them back to the module.
-            let chain = origins(source, cells.as_ref(), derived.as_ref());
+            let chain = origins(source, cells, derived);
             magic.generate_retraced_map(Some(filename), &mut Retracer::new(&chain, input, source))
         };
         Some(SourceMapOutput {

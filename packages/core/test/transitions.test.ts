@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   catchError,
   createRoot,
@@ -15,8 +15,18 @@ const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0
 /** One microtask: where the urgent flush runs. */
 const micro = (): Promise<void> => Promise.resolve();
 
+/**
+ * Stops the clock, so a turn of the lane never runs out of time: on a busy machine the few milliseconds of a turn can
+ * pass between two effects, and the rest then waits for the next turn, as it should.
+ */
+function stopClock(): void {
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  onTestFinished(() => clock.mockRestore());
+}
+
 describe("transitions: lane scheduling", () => {
   it("[TRN-01] an effect written inside startTransition runs in the lane, not inside flushSync", async () => {
+    stopClock();
     const log: number[] = [];
     let set: (next: number) => void = () => undefined;
     createRoot(() => {
@@ -37,6 +47,7 @@ describe("transitions: lane scheduling", () => {
   });
 
   it("[TRN-02] urgent writes flush in the microtask, before the transition lane", async () => {
+    stopClock();
     const log: string[] = [];
     let setA: (next: number) => void = () => undefined;
     let setB: (next: number) => void = () => undefined;
@@ -63,6 +74,7 @@ describe("transitions: lane scheduling", () => {
   });
 
   it("[TRN-03] the promise returned by startTransition resolves after the lane has applied the writes", async () => {
+    stopClock();
     let seen = false;
     let set: (next: number) => void = () => undefined;
     createRoot(() => {
@@ -78,6 +90,7 @@ describe("transitions: lane scheduling", () => {
   });
 
   it("[TRN-04] useTransition reports isPending from start until the transition settles", async () => {
+    stopClock();
     let set: (next: number) => void = () => undefined;
     let pending: () => boolean = () => false;
     let start: (fn: () => void) => Promise<void> = () => Promise.resolve();
@@ -100,6 +113,7 @@ describe("transitions: lane scheduling", () => {
   });
 
   it("[TRN-05] useDeferredValue keeps the previous value until the lane runs", async () => {
+    stopClock();
     let set: (next: number) => void = () => undefined;
     let deferred: () => number = () => -1;
     const seen: number[] = [];
@@ -122,6 +136,7 @@ describe("transitions: lane scheduling", () => {
   });
 
   it("[TRN-06] an error thrown by a transition effect reaches the nearest error handler", async () => {
+    stopClock();
     const errors: unknown[] = [];
     let set: (next: number) => void = () => undefined;
     createRoot(() => {
@@ -146,6 +161,7 @@ describe("transitions: lane scheduling", () => {
   });
 
   it("[TRN-07] an urgent write promotes an effect already waiting in the lane", async () => {
+    stopClock();
     const runs: number[] = [];
     let setA: (next: number) => void = () => undefined;
     let setB: (next: number) => void = () => undefined;
@@ -169,6 +185,7 @@ describe("transitions: lane scheduling", () => {
   });
 
   it("[TRN-08] several transitions before the lane runs produce one run with the newest value", async () => {
+    stopClock();
     const runs: number[] = [];
     let set: (next: number) => void = () => undefined;
     createRoot(() => {

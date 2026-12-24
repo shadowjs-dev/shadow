@@ -15,9 +15,12 @@ import {
   beginClaiming,
   claimElement,
   claimPortal,
+  dropUntakenRegions,
   endClaiming,
   isClaiming,
+  isRegionMarker,
   liftedRegions,
+  registerKeys,
   releaseUnclaimedPortals,
   takeRegion,
   withoutClaiming,
@@ -76,10 +79,9 @@ function stripLeftovers(container: Node): void {
   if (doc === null) return;
   if (doc.body !== null) releaseUnclaimedPortals(doc.body);
   const walker = doc.createTreeWalker(container, NodeFilter.SHOW_COMMENT);
-  const stale: Comment[] = [];
+  const stale: ChildNode[] = [];
   while (walker.nextNode()) {
-    const comment = walker.currentNode as Comment;
-    if (comment.data === "[" || comment.data === "]") stale.push(comment);
+    if (isRegionMarker(walker.currentNode)) stale.push(walker.currentNode as Comment);
   }
   for (const comment of stale) comment.remove();
 }
@@ -124,11 +126,7 @@ export function hydrate(
       __DEV__ ? "hydrate(): a hydration pass is already running." : "SHADOW_HYDRATE_RUNNING",
     );
   const registry = new Map<string, Element>();
-  const roots: Element[] = container instanceof Element ? [container] : [];
-  for (const element of [...roots, ...Array.from(container.querySelectorAll("[data-hk]"))]) {
-    const key = element.getAttribute("data-hk");
-    if (key !== null) registry.set(key, element);
-  }
+  registerKeys(registry, container);
   beginClaiming(registry, options.onRecoverableError);
   // The renderer reaches the claiming code only through this hook, installed for this pass alone.
   const passClaims: Claims = {
@@ -177,6 +175,7 @@ export function hydrate(
       ),
     );
     flushSync();
+    dropUntakenRegions();
   } catch (error) {
     // The caller gets no dispose function from a hydration that throws, so the root must not stay alive. Its
     // effects and listeners go; the server's markup stays, so the page keeps what the server rendered.

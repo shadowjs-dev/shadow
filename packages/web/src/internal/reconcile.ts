@@ -17,8 +17,11 @@ export function keepFocus(at: Node, run: () => void): void {
   if (active != null && root.activeElement !== active) active.focus({ preventScroll: true });
 }
 
-/** Removes `node` only when it is still a child of `parent`, so detached nodes are ignored. */
-function removeNode(parent: Node, node: Node): void {
+/**
+ * Removes `node` only when it is still a child of `parent`, so detached nodes are ignored.
+ * @internal
+ */
+export function removeNode(parent: Node, node: Node): void {
   if (node.parentNode === parent) parent.removeChild(node);
 }
 
@@ -124,28 +127,22 @@ export function reconcileNodes(
     return;
   }
 
-  // Pure insertion (initial render or append): skip building the target Map.
-  if (prevTail === head) {
-    for (let index = head; index < nextTail; index += 1) {
-      parent.insertBefore(next[index] as Node, before);
-    }
-    return;
-  }
-
-  const target = new Map<Node, number>();
-  for (let index = head; index < nextTail; index += 1) {
-    target.set(next[index] as Node, index);
-  }
-
   const survivors: number[] = [];
-  for (let index = head; index < prevTail; index += 1) {
-    const node = prev[index] as Node;
-    const position = target.get(node);
-    if (position === undefined) removeNode(parent, node);
-    else survivors.push(position);
+  // A pure insertion (initial render or append) has nothing to match, so it builds no Map.
+  if (prevTail > head) {
+    const target = new Map<Node, number>();
+    for (let index = head; index < nextTail; index += 1) {
+      target.set(next[index] as Node, index);
+    }
+    for (let index = head; index < prevTail; index += 1) {
+      const node = prev[index] as Node;
+      const position = target.get(node);
+      if (position === undefined) removeNode(parent, node);
+      else survivors.push(position);
+    }
   }
 
-  // Nothing survived: the new nodes go in document order. Inserting them back to front (the move loop below)
+  // Nothing was there, or nothing survived: the new nodes go in document order. Inserting them back to front (the move loop below)
   // ends with the same tree but not the same steps, and a `<select>` picks its shown option while its options
   // arrive, so a replaced option list would show the wrong value.
   if (survivors.length === 0) {

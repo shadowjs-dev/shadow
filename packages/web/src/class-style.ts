@@ -126,6 +126,11 @@ export function classList(
   }
   const before: Record<string, unknown> = prev ?? {};
   const keys = new Set([...Object.keys(before), ...Object.keys(next)]);
+  // A name that a key still on lists stays when another key with the same name goes off.
+  const kept = Object.keys(next)
+    .filter((key) => enabled(next, key))
+    .join(" ")
+    .split(/\s+/);
   for (const key of keys) {
     // Own properties only: `next["constructor"]` would otherwise read Object.prototype's function
     // and a class with that name could never be switched on.
@@ -133,7 +138,7 @@ export function classList(
     const was = enabled(before, key);
     if (now === was) continue;
     for (const token of key.split(/\s+/)) {
-      if (token !== "") el.classList.toggle(token, now);
+      if (token !== "" && (now || !kept.includes(token))) el.classList.toggle(token, now);
     }
   }
   return next;

@@ -532,11 +532,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
     /// Wraps a statement in an effect when the expression is dynamic.
     fn run(&mut self, dynamic: bool, statement: String) -> String {
         if dynamic {
-            let trimmed = statement
-                .strip_suffix(';')
-                .unwrap_or(&statement)
-                .to_string();
-            self.effect(&trimmed)
+            self.effect(statement.strip_suffix(';').unwrap_or(&statement))
         } else {
             statement
         }
@@ -606,8 +602,8 @@ impl<'t, 'a> Ctx<'t, 'a> {
         element: &ElementIR,
         var: Option<&str>,
         block: &mut Block,
-    ) -> Result<(String, Vec<String>)> {
-        let mut html = String::new();
+        html: &mut String,
+    ) -> Result<Vec<String>> {
         let mut post: Vec<String> = Vec::new();
         let spread_at = element
             .attrs
@@ -686,7 +682,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
                         block.ops.push(format!("{call}({var}, {rendered});"));
                         continue;
                     }
-                    html.push_str(&attribute_html(name, value, is_svg));
+                    push_attribute(html, name, value, is_svg);
                 }
                 Attr::Expr { start, .. } => {
                     let Some(var) = var else {
@@ -733,7 +729,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
                 self.gen_expr_attr(element, directive, var, block, &mut post, is_svg)?;
             }
         }
-        Ok((html, post))
+        Ok(post)
     }
 
     fn gen_expr_attr(
@@ -755,9 +751,9 @@ impl<'t, 'a> Ctx<'t, 'a> {
         };
         // `xlinkHref` is the namespaced `xlink:href` in SVG; every other name is spelled as written here.
         let name: String = if is_svg && is_xlink_camel(raw_name) {
-            attribute_name(raw_name, true)
+            attribute_name(raw_name, true).into_owned()
         } else {
-            raw_name.clone()
+            raw_name.to_string()
         };
         // Forgiving: a bare identifier may hold a signal accessor (`value={count}`). It is read through
         // a small unwrap inside a binding, so it works whether it holds a value or an accessor.
@@ -926,10 +922,16 @@ impl<'t, 'a> Ctx<'t, 'a> {
             return Ok(());
         }
         if assigns_property(element, &name) {
-            // A select's value may be an array (`multiple`): a helper selects the options it lists.
+            // A select's value may be an array (`multiple`): a helper selects the options it lists. A
+            // `defaultValue` is only where it starts: the third argument lets the user's pick outlive a
+            // change of the options.
             let assignment =
                 if (name == "value" || name == "defaultValue") && element.tag == "select" {
-                    format!("{}({var}, {text});", self.reg.helper("setSelectValue"))
+                    let initial = if name == "value" { "" } else { ", true" };
+                    format!(
+                        "{}({var}, {text}{initial});",
+                        self.reg.helper("setSelectValue")
+                    )
                 } else if name == "value" {
                     format!("{var}.value = ({text}) ?? \"\";")
                 } else {
@@ -1012,9 +1014,13 @@ impl<'t, 'a> Ctx<'t, 'a> {
         element: &ElementIR,
         var: Option<&str>,
         block: &mut Block,
-    ) -> Result<String> {
+        html: &mut String,
+    ) -> Result<()> {
         let items = &element.children;
-        let raw = RAW_TEXT_ELEMENTS.contains(&element.tag.as_str());
+        if items.is_empty() {
+            return Ok(());
+        }
+        let raw = RAW_TEXT_ELEMENTS.contains(&element.tag.as_ref());
         let mut nodes: Vec<NodePlan> = Vec::new();
         let mut slots: Vec<SlotPlan> = Vec::new();
         // For each item: the node index it belongs to, or `None` for a slot, and the slot index.
@@ -1149,7 +1155,6 @@ impl<'t, 'a> Ctx<'t, 'a> {
         }
 
         // Emission in item order.
-        let mut html = String::new();
         let mut last_var: Option<String> = None;
         let mut since: usize = 0;
         let mut processed: Option<usize> = None;
@@ -1166,7 +1171,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
                         var,
                         block,
                         raw,
-                        &mut html,
+                        html,
                         &mut last_var,
                         &mut since,
                     )?;
@@ -1208,7 +1213,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
                     .push(format!("{name} = {anchor}({}, null)", var.unwrap_or("")));
             }
         }
-        Ok(html)
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1282,8 +1287,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
             }
             NodePlan::Element { item, name } => {
                 if let Some(ChildIR::Element(inner)) = element.children.get(*item) {
-                    let walked = self.walk_element(inner, name.as_deref(), block)?;
-                    html.push_str(&walked);
+                    self.walk_element(inner, name.as_deref(), block, html)?;
                 }
             }
         }
@@ -1317,10 +1321,13 @@ impl<'t, 'a> Ctx<'t, 'a> {
         element: &ElementIR,
         var: Option<&str>,
         block: &mut Block,
-    ) -> Result<String> {
-        let (attr_html, post) = self.gen_attrs(element, var, block)?;
-        let mut html = format!("<{}{attr_html}>", element.tag);
-        if VOID_ELEMENTS.contains(&element.tag.as_str()) {
+        html: &mut String,
+    ) -> Result<()> {
+        html.push('<');
+        html.push_str(&element.tag);
+        let post = self.gen_attrs(element, var, block, html)?;
+        html.push('>');
+        if VOID_ELEMENTS.contains(&element.tag.as_ref()) {
             if !element.children.is_empty() {
                 return fail_at(
                     "VOID_CHILDREN",
@@ -1329,12 +1336,14 @@ impl<'t, 'a> Ctx<'t, 'a> {
                 );
             }
             block.ops.extend(post);
-            return Ok(html);
+            return Ok(());
         }
-        html.push_str(&self.walk_children(element, var, block)?);
+        self.walk_children(element, var, block, html)?;
         block.ops.extend(post);
-        html.push_str(&format!("</{}>", element.tag));
-        Ok(html)
+        html.push_str("</");
+        html.push_str(&element.tag);
+        html.push('>');
+        Ok(())
     }
 
     fn gen_element_root(&mut self, element: &ElementIR) -> Result<String> {
@@ -1344,7 +1353,8 @@ impl<'t, 'a> Ctx<'t, 'a> {
         } else {
             None
         };
-        let html = self.walk_element(element, root_var.as_deref(), &mut block)?;
+        let mut html = String::new();
+        self.walk_element(element, root_var.as_deref(), &mut block, &mut html)?;
         let template = self.reg.template(&html, element_flags(element));
         let Some(root_var) = root_var else {
             return Ok(format!("{template}()"));
@@ -1420,11 +1430,13 @@ fn push_plain(segments: &mut Vec<Segment>, entry: String) {
     }
 }
 
-fn attribute_html(name: &str, value: &StaticValue, svg: bool) -> String {
-    let attr = attribute_name(name, svg);
-    match value {
-        StaticValue::True => format!(" {attr}"),
-        StaticValue::Text(text) => format!(" {attr}=\"{}\"", escape_html_attribute(text)),
+fn push_attribute(html: &mut String, name: &str, value: &StaticValue, svg: bool) {
+    html.push(' ');
+    html.push_str(&attribute_name(name, svg));
+    if let StaticValue::Text(text) = value {
+        html.push_str("=\"");
+        html.push_str(&escape_html_attribute(text));
+        html.push('"');
     }
 }
 
@@ -1482,7 +1494,7 @@ fn assigns_property(element: &ElementIR, name: &str) -> bool {
         return false;
     }
     match PROPERTY_TAGS.iter().find(|(property, _)| *property == name) {
-        Some((_, tags)) => tags.contains(&element.tag.as_str()),
+        Some((_, tags)) => tags.contains(&element.tag.as_ref()),
         None => true,
     }
 }

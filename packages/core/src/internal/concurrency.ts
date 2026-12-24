@@ -12,12 +12,21 @@ import {
   FLAG_QUEUED,
   FLAG_RENDER,
   FLAG_TRANSITION,
+  FLAG_VIA_LANE,
   KIND_EFFECT,
 } from "./flags";
 import { Computation, hasObservers, markObservers, readSignal, Signal } from "./graph";
 import { addCleanup, finishDisposal, Owner } from "./owner";
-import { clearQueues, hasPending, place, renderQueue, userQueue } from "./queue";
-import { byCreation, MAX_FLUSH_PASSES, reportUncaught, runQueued, schedule } from "./scheduler";
+import { hasPending, place } from "./queue";
+import {
+  byCreation,
+  clearQueues,
+  dropQueue,
+  MAX_FLUSH_PASSES,
+  reportUncaught,
+  runQueued,
+  schedule,
+} from "./scheduler";
 import {
   type BoundaryHold,
   type Hooks,
@@ -89,8 +98,8 @@ function createHooks(): Hooks {
 
   /**
    * Runs the lane effects of one phase, parents before children, siblings by creation, until none is
-   * left or the turn's time is used (`true` then). What did not run goes back in front of what the
-   * effects above queued meanwhile, so the next turn starts with it.
+   * left or the turn's time is used (`true` then). What did not run goes back to the queue, which the next
+   * turn sorts again together with what the effects above queued meanwhile.
    */
   const drainLane = (queue: Computation[], turn: { deadline: number; ran: boolean }): boolean => {
     const batch = queue.splice(0, queue.length);
@@ -100,11 +109,9 @@ function createHooks(): Hooks {
       // Promoted to the urgent queue meanwhile: that queue runs it.
       if ((effect.flags & FLAG_TRANSITION) === 0) continue;
       if (turn.ran && performance.now() >= turn.deadline) {
-        const arrived = queue.splice(0, queue.length);
-        // Loops, not a spread: a lane can hold more effects than a call takes arguments.
+        // A loop, not a spread: a lane can hold more effects than a call takes arguments.
         for (let rest = index; rest < batch.length; rest += 1)
           queue.push(batch[rest] as Computation);
-        for (const late of arrived) queue.push(late);
         return true;
       }
       effect.flags &= ~(FLAG_QUEUED | FLAG_TRANSITION);
@@ -199,43 +206,40 @@ function createHooks(): Hooks {
 
   /** The hook's `place`: parks a paused effect or queues a lane effect. */
   const parkOrLane = (effect: Computation, inLane: boolean): void => {
+    effect.flags &= ~(FLAG_PARKED | FLAG_TRANSITION);
+    if (inLane) effect.flags |= FLAG_TRANSITION;
     if (effect.pauses > 0) {
       // Paused: parked (unqueued) until the owner resumes. A lane effect keeps its lane.
-      effect.flags = inLane
-        ? effect.flags | FLAG_PARKED | FLAG_TRANSITION
-        : (effect.flags | FLAG_PARKED) & ~FLAG_TRANSITION;
+      effect.flags |= FLAG_PARKED;
       return;
     }
-    const render = (effect.flags & FLAG_RENDER) !== 0;
-    effect.flags = (effect.flags & ~FLAG_PARKED) | FLAG_QUEUED | FLAG_TRANSITION;
-    if (render) laneRender.push(effect);
-    else laneUser.push(effect);
+    effect.flags |= FLAG_QUEUED;
+    ((effect.flags & FLAG_RENDER) !== 0 ? laneRender : laneUser).push(effect);
     scheduleLane();
   };
 
   const promote = (effect: Computation): void => {
     // Lane-only effects (useDeferredValue's watcher) and paused effects stay where they are.
-    if ((effect.flags & FLAG_LANE) !== 0 || effect.pauses > 0) return;
-    if ((effect.flags & FLAG_PARKED) !== 0) {
-      place(effect, false);
-      return;
-    }
-    if ((effect.flags & (FLAG_QUEUED | FLAG_TRANSITION)) !== (FLAG_QUEUED | FLAG_TRANSITION))
-      return;
+    if (rt.inTransition || (effect.flags & FLAG_LANE) !== 0 || effect.pauses > 0) return;
+    const waiting = FLAG_QUEUED | FLAG_TRANSITION;
+    if ((effect.flags & FLAG_PARKED) === 0 && (effect.flags & waiting) !== waiting) return;
     // Still listed in the lane array; the lane skips entries that no longer carry FLAG_TRANSITION.
-    effect.flags &= ~FLAG_TRANSITION;
-    if ((effect.flags & FLAG_RENDER) !== 0) renderQueue.push(effect);
-    else userQueue.push(effect);
+    effect.flags &= ~FLAG_QUEUED;
+    place(effect, false);
+  };
+
+  const passes = (memo: Computation, fresh: boolean): boolean => {
+    // The effects below a memo that a transition made stale wait in the lane, and an urgent write makes them due now.
+    // It takes the flag away, so a memo is walked once however many paths lead to it.
+    const lane = rt.inTransition;
+    const goes = fresh || (!lane && (memo.flags & FLAG_VIA_LANE) !== 0);
+    if (goes) memo.flags = (memo.flags & ~FLAG_VIA_LANE) | (lane ? FLAG_VIA_LANE : 0);
+    return goes;
   };
 
   const clear = (): void => {
-    for (const queue of [laneRender, laneUser]) {
-      for (const effect of queue) {
-        effect.flags &= ~(FLAG_QUEUED | FLAG_TRANSITION);
-        effect.state = CLEAN;
-      }
-      queue.length = 0;
-    }
+    dropQueue(laneRender);
+    dropQueue(laneUser);
   };
 
   const suspend = (node: Computation, error: unknown): boolean => {
@@ -280,7 +284,7 @@ function createHooks(): Hooks {
         if (node.disposed) continue;
         node.state = DIRTY;
         if (node.kind === KIND_EFFECT) place(node, true);
-        else markObservers(node);
+        else if (passes(node, true)) markObservers(node);
       }
     } finally {
       rt.inTransition = previous;
@@ -316,8 +320,8 @@ function createHooks(): Hooks {
 
   const createHold = (onSettled: () => void): TransitionHold => {
     let count = 0;
-    let holding = false;
     let engagedOnce = false;
+    const own = boundaryHold();
     const tracker = {
       increment(): void {
         count += 1;
@@ -325,32 +329,19 @@ function createHooks(): Hooks {
       decrement(): void {
         count -= 1;
         if (count !== 0) return;
-        if (holding) {
-          holding = false;
-          // Everything that kept its value for this hold runs again, now that the data arrived.
-          wakeSuspended();
-          endHold();
-        }
+        own.release();
         onSettled();
       },
       hold(): boolean {
         engagedOnce = true;
-        if (!holding) {
-          holding = true;
-          beginHold();
-        }
-        return true;
+        return own.engage();
       },
     };
     return {
       run: (fn) => runWithContext(SuspenseContext, tracker, fn),
       count: () => count,
       engaged: () => engagedOnce,
-      drop: () => {
-        if (!holding) return;
-        holding = false;
-        endHold();
-      },
+      drop: () => own.end(false),
     };
   };
 
@@ -374,24 +365,24 @@ function createHooks(): Hooks {
   };
 
   /** A Suspense boundary's hold: engaged by a transition read, released when its data arrived. */
-  const boundaryHold = (): BoundaryHold => {
+  const boundaryHold = (): BoundaryHold & { end(wake: boolean): void } => {
     let holding = false;
+    const end = (wake: boolean): void => {
+      if (!holding) return;
+      holding = false;
+      // Everything that kept its value for this hold runs again, with the data that arrived.
+      if (wake) wakeSuspended();
+      endHold();
+    };
     return {
       engage: () => {
-        if (!holding) {
-          holding = true;
-          beginHold();
-        }
+        if (!holding) beginHold();
+        holding = true;
         return true;
       },
-      release: () => {
-        if (!holding) return;
-        holding = false;
-        // Everything that kept its value for this boundary runs again, with the data that arrived.
-        wakeSuspended();
-        endHold();
-      },
+      release: () => end(true),
       holding: () => holding,
+      end,
     };
   };
 
@@ -483,20 +474,17 @@ function createHooks(): Hooks {
       step(choice: C): boolean {
         readSignal(settled);
         if (pending !== undefined) {
-          if (!same(pending.choice, choice)) {
-            const dropped = pending;
-            pending = undefined;
-            dropped.hold?.drop();
-            dropped.dispose?.();
-          } else if ((pending.hold?.count() ?? 0) > 0) {
-            // Still waiting for data: the shown branch stays on screen, untouched.
-            return true;
-          } else {
-            const ready = pending;
-            pending = undefined;
-            commit(ready);
+          const built = pending;
+          const wanted = same(built.choice, choice);
+          // Still waiting for data: the shown branch stays on screen, untouched.
+          if (wanted && (built.hold?.count() ?? 0) > 0) return true;
+          pending = undefined;
+          if (wanted) {
+            commit(built);
             return true;
           }
+          built.hold?.drop();
+          built.dispose?.();
         }
         // A transition replacing the shown branch: build it first, keep the shown one until it is ready.
         if (state.live !== undefined && rt.inTransition) {
@@ -517,6 +505,7 @@ function createHooks(): Hooks {
   return {
     place: parkOrLane,
     promote,
+    passes,
     clear,
     suspend,
     holdReader,

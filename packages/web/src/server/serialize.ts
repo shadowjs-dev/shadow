@@ -125,7 +125,7 @@ export function serialize(data: unknown): string {
     if (typeof value === "number") return encodeNumber(value);
     if (typeof value === "bigint") return { $: "big", v: value.toString() };
     if (typeof value === "object") return { $: "ref", i: slotOf(value) };
-    throw invalid("UNSERIALIZABLE_VALUE", `A ${typeof value} cannot be serialized.`);
+    throw invalid("UNSERIALIZABLE_VALUE", __DEV__ ? `A ${typeof value} cannot be serialized.` : "");
   };
 
   const encodeEntry = (value: object): unknown => {
@@ -158,7 +158,9 @@ export function serialize(data: unknown): string {
     if (!isPlainObject(value)) {
       throw invalid(
         "UNSERIALIZABLE_VALUE",
-        "Only plain objects, arrays, Map, Set, Date, URL, ArrayBuffer and typed arrays can be serialized.",
+        __DEV__
+          ? "Only plain objects, arrays, Map, Set, Date, URL, ArrayBuffer and typed arrays can be serialized."
+          : "",
       );
     }
     const pairs: unknown[] = [];

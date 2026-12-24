@@ -86,7 +86,10 @@ export function rawElementContent(tag: string, value: unknown): string {
  */
 export function ssrRawText(tag: "script" | "style", value: unknown): SsrNode {
   if (typeof tag !== "string" || !RAW_TEXT_ELEMENTS.has(tag.toLowerCase())) {
-    throw invalid("INVALID_RAW_TEXT_TAG", "ssrRawText(): the tag must be script or style.");
+    throw invalid(
+      "INVALID_RAW_TEXT_TAG",
+      __DEV__ ? "ssrRawText(): the tag must be script or style." : "",
+    );
   }
   return new SsrNode(rawTextContent(tag, value));
 }

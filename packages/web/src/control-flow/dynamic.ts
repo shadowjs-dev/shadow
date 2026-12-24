@@ -112,6 +112,7 @@ function buildElement(tag: string, props: object): unknown {
         return [ssrRaw("<!--[-->"), children, ssrRaw("<!--]-->")];
       },
       true,
+      SVG_PATTERN.test(tag.toLowerCase()),
     );
   }
   const el = claims.current.claimElement(nextKey()) ?? createTagged(tag);

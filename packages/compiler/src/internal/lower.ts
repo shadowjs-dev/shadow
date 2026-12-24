@@ -275,9 +275,7 @@ function isScriptUrl(value: string): boolean {
     if (code > 0x1f && (code < 0x7f || code > 0x9f)) kept += char;
   }
   const normalized = kept.trim().toLowerCase();
-  return ["javascript:", "data:text/html", "vbscript:"].some((prefix) =>
-    normalized.startsWith(prefix),
-  );
+  return /^(?:javascript:|vbscript:|data:\s*text\/html)/.test(normalized);
 }
 
 /** True for an attribute that holds a URL, under its HTML name or its React name (`xlinkHref`). */
@@ -324,7 +322,10 @@ function staticAttribute(
   if (name === "defaultChecked") return { kind: "static", name: "checked", value: true, start };
   if (name === "defaultValue" || name === "value") {
     if (tag === "select" || tag === "textarea") {
-      return property("value", JSON.stringify(typeof value === "string" ? value : ""));
+      return property(
+        tag === "select" ? name : "value",
+        JSON.stringify(typeof value === "string" ? value : ""),
+      );
     }
     // The template parser would rewrite the value (CR becomes LF, NUL becomes U+FFFD): like a literal
     // child with such text, it is not written into the markup but set at run time.

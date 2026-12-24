@@ -1,5 +1,6 @@
 import { createRoot, flushSync, useSignal } from "@shadow-js/core";
 import { createComponent, hydrate } from "@shadow-js/web";
+import { claimElement, nextKey } from "@shadow-js/web/extend";
 import { afterEach, describe, expect, it } from "vitest";
 import { load } from "./support/compile";
 
@@ -101,6 +102,63 @@ describe("hydrate", () => {
     expect(el.textContent).toBe("ABtail");
     expect(el.firstElementChild).toBe(div);
     expect(comments(el)).toBe(0);
+  });
+
+  it("[HYD-07] content that is alone at the end of its parent is adopted without leaving the document", async () => {
+    const mod = await load<{ App: (props: { items: string[] }) => unknown }>(
+      `import { createComponent } from "@shadow-js/web";
+       const Item = (props) => <li>{props.v}<b>{props.v} and {props.v}</b></li>;
+       export const App = (props) => <ul>{props.items.map((v) => <Item v={v} />)}</ul>;`,
+    );
+    const item = (key: number, v: string): string =>
+      `<li data-hk="0-0-${key}-0"><!--[-->${v}<!--]--><b><!--[-->${v}<!--]--> and <!--[-->${v}<!--]--></b></li>`;
+    const el = host(`<ul data-hk="0-0-0"><!--[-->${item(1, "a")}${item(2, "b")}<!--]--></ul>`);
+    const lis = Array.from(el.querySelectorAll("li"));
+    const moved: Node[] = [];
+    const list = el.firstElementChild as HTMLElement;
+    const remove = list.removeChild.bind(list);
+    list.removeChild = <T extends Node>(node: T): T => {
+      moved.push(node);
+      return remove(node);
+    };
+    hydrate(() => createComponent(mod.App, { items: ["a", "b"] }), el);
+    expect(moved.map((node) => node.nodeType)).toEqual([8, 8]);
+    expect(Array.from(el.querySelectorAll("li"))).toEqual(lis);
+    expect(el.innerHTML).toBe("<ul><li>a<b>a and a</b></li><li>b<b>b and b</b></li></ul>");
+  });
+
+  it("[HYD-08] two regions at the end of a parent keep their order", async () => {
+    const [a, setA] = useSignal("a");
+    const [b, setB] = useSignal("b");
+    const mod = await load<{ App: (props: { a: () => string; b: () => string }) => unknown }>(
+      "export const App = (props) => <p>x{props.a()}{props.b()}</p>;",
+    );
+    const el = host('<p data-hk="0-0-0">x<!--[-->a<!--]--><!--[-->b<!--]--></p>');
+    hydrate(() => createComponent(mod.App, { a, b }), el);
+    expect(el.textContent).toBe("xab");
+    flushSync(() => setB("B"));
+    expect(el.textContent).toBe("xaB");
+    flushSync(() => setA("A"));
+    expect(el.textContent).toBe("xAB");
+  });
+
+  it("[HYD-09] content no region adopts is gone when the pass ends", () => {
+    const el = host('<p data-hk="0-0">x<!--[-->left<!--]--></p>');
+    hydrate(() => claimElement(nextKey()), el);
+    expect(el.innerHTML).toBe("<p>x</p>");
+  });
+
+  it("[HYD-10] text the parser split is one node again, as in the template", () => {
+    const el = host('<p data-hk="0-0">one <!--[-->mid<!--]-->two</p>');
+    const p = el.firstElementChild as HTMLElement;
+    p.append(document.createTextNode(" three"));
+    let texts: string[] = [];
+    hydrate(() => {
+      const claimed = claimElement(nextKey()) as HTMLElement;
+      texts = Array.from(claimed.childNodes, (node) => (node as Text).data);
+      return claimed;
+    }, el);
+    expect(texts).toEqual(["one two three"]);
   });
 
   it("[HYD-06] dispose removes everything", async () => {

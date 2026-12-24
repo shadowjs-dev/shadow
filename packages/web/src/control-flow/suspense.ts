@@ -1,5 +1,6 @@
 import {
   type Accessor,
+  catchError,
   getOwner,
   runWithOwner,
   SuspenseContext,
@@ -190,21 +191,32 @@ function suspenseOnServer(
     id: key,
     rebuild: (): string | null => {
       const next = createTracker();
-      const rebuilt = runWithOwner(owner, () =>
-        withScope(childScope(key), () =>
+      let failed = false;
+      let html: string | null = null;
+      const render = (): void => {
+        const rebuilt = withScope(childScope(key), () =>
           SuspenseContext({
             value: next.tracker,
             get children() {
               return props.children;
             },
           }),
-        ),
+        );
+        if (next.count() === 0) html = escape((rebuilt as () => unknown)());
+      };
+      // An error goes on to the boundary around this one, or to the root's reporter. With neither it is thrown here.
+      runWithOwner(owner, () =>
+        catchError(render, (error) => {
+          failed = true;
+          throw error;
+        }),
       );
-      if (next.count() > 0) {
-        sink.defer(boundary);
+      if (failed && sink.fail !== undefined) {
+        sink.fail(boundary);
         return null;
       }
-      return escape((rebuilt as () => unknown)());
+      if (html === null) sink.defer(boundary);
+      return html;
     },
   };
   sink.defer(boundary);

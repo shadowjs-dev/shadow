@@ -8,10 +8,10 @@ import {
   type Owner,
   readComputation,
 } from "@shadow-js/core/extend";
-import { leaves } from "./internal/accessor";
+import { isLeaf, leaves } from "./internal/accessor";
 import { checkClaimedText } from "./internal/claim";
 import { claims } from "./internal/hydration-hooks";
-import { keepFocus, reconcileNodes } from "./internal/reconcile";
+import { keepFocus, reconcileNodes, removeNode } from "./internal/reconcile";
 
 /** One piece of a value after flattening: a DOM node, or text to be turned into a Text node. */
 type Part = Node | string;
@@ -126,30 +126,29 @@ function materialize(region: Region, parts: readonly Part[]): Node[] {
   const seen = new Set<Node>();
   let pool: Map<string, Text[]> | undefined;
   for (const part of parts) {
-    if (typeof part === "string") {
+    let node = part;
+    if (typeof node === "string") {
       if (pool === undefined) {
         pool = new Map();
-        for (const node of region.nodes) {
-          if (node instanceof Text && ownsText(region, node)) {
-            const list = pool.get(node.data);
-            if (list === undefined) pool.set(node.data, [node]);
-            else list.push(node);
+        for (const old of region.nodes) {
+          if (old instanceof Text && ownsText(region, old)) {
+            const list = pool.get(old.data);
+            if (list === undefined) pool.set(old.data, [old]);
+            else list.push(old);
           }
         }
       }
-      let text = pool.get(part)?.pop();
+      let text = pool.get(node)?.pop();
       if (text === undefined) {
-        text = documentOf(region.parent).createTextNode(part);
+        text = documentOf(region.parent).createTextNode(node);
         addText(region, text);
       }
-      seen.add(text);
-      nodes[count] = text;
-      count += 1;
-    } else if (!seen.has(part)) {
-      seen.add(part);
-      nodes[count] = part;
-      count += 1;
+      node = text;
     }
+    if (seen.has(node)) continue;
+    seen.add(node);
+    nodes[count] = node;
+    count += 1;
   }
   nodes.length = count;
   return nodes;
@@ -166,7 +165,7 @@ function endOf(region: Region, last: Node | undefined): Node | null {
 }
 
 /** Callbacks to run after a region of a parent has committed (see `watchCommits`). */
-const commitWatchers = new WeakMap<Node, Set<() => void>>();
+const commitWatchers = new WeakMap<Node, Set<(parent: Node) => void>>();
 
 /**
  * Runs `run` after every commit to a region of `parent`, so code that depends on which nodes the
@@ -183,10 +182,11 @@ export function watchCommits(parent: Node, run: () => void): void {
 
 /**
  * Like {@link watchCommits}, for a watch that lives as long as `parent` does: it is not tied to the owner that is
- * current, so a binding that runs again does not end it. The select's value (see `setSelectValue`) uses it.
+ * current, so a binding that runs again does not end it. The same function is kept once for a parent, and gets the parent
+ * as its argument. The select's value (see `setSelectValue`) uses it.
  * @internal
  */
-export function keepWatchingCommits(parent: Node, run: () => void): void {
+export function keepWatchingCommits(parent: Node, run: (parent: Node) => void): void {
   let set = commitWatchers.get(parent);
   if (set === undefined) {
     set = new Set();
@@ -197,7 +197,7 @@ export function keepWatchingCommits(parent: Node, run: () => void): void {
 
 function notifyCommits(node: Node): void {
   const set = commitWatchers.get(node);
-  if (set !== undefined) for (const run of set) run();
+  if (set !== undefined) for (const run of set) run(node);
 }
 
 /** Applies a flattened value to a region and notifies commit watchers. */
@@ -276,10 +276,8 @@ export function createRegion(parent: Node, anchorNode: Node | null, initial: unk
   };
   if (initial !== undefined) {
     nodes = [];
-    const seen = new Set<Node>();
-    for (const part of flatten(initial)) {
-      if (typeof part === "string" || seen.has(part) || part.parentNode !== parent) continue;
-      seen.add(part);
+    for (const part of new Set(flatten(initial))) {
+      if (typeof part === "string" || part.parentNode !== parent) continue;
       nodes.push(part);
       if (part instanceof Text) addText(region, part);
     }
@@ -314,17 +312,12 @@ function linkRegion(region: Region): void {
  */
 function containsFunction(root: unknown): boolean {
   if (typeof root === "function") return true;
-  if (!Array.isArray(root)) return false;
-  const stack: unknown[][] = [root];
-  const seen = new Set<unknown[]>([root]);
-  while (stack.length > 0) {
-    for (const item of stack.pop() as unknown[]) {
-      if (typeof item === "function") return true;
-      if (Array.isArray(item) && !seen.has(item)) {
-        seen.add(item);
-        stack.push(item);
-      }
-    }
+  if (isLeaf(root)) return false;
+  // A Set also visits what is added while it is walked, and an array met twice is entered once.
+  const found = new Set<unknown>([root]);
+  for (const item of found) {
+    if (typeof item === "function") return true;
+    for (const child of item as unknown[]) if (!isLeaf(child)) found.add(child);
   }
   return false;
 }
@@ -414,7 +407,7 @@ export function moveRegion(region: Region, parent: Node, move: (node: Node) => v
 export function removeRegion(region: Region): void {
   adoptText(region);
   for (const node of region.nodes) {
-    if (node.parentNode === region.parent) region.parent.removeChild(node);
+    removeNode(region.parent, node);
   }
   region.nodes = EMPTY_NODES;
   region.texts = null;

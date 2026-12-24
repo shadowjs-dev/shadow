@@ -435,6 +435,12 @@ function serializeChildren(d: DomContext, el: ElementIR, parts: Parts): void {
 
 function serializeElement(d: DomContext, el: ElementIR, parts: Parts, root: boolean): void {
   const hydratable = d.hydratable;
+  for (const attr of el.attrs) {
+    // What follows a spread is part of the props object, whose `children` are content on both targets.
+    if (attr.kind === "spread") break;
+    if (attr.name === "children")
+      fail(d, "CHILDREN_ATTRIBUTE", "Use JSX children, not a children attribute.", attr.start);
+  }
   if (el.attrs.some((a) => a.kind === "spread")) {
     const children = new Parts();
     serializeChildren(d, el, children);

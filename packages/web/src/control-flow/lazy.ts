@@ -1,5 +1,12 @@
 import { type Accessor, untrack, useMemo, useResource } from "@shadow-js/core";
 
+/**
+ * The loads of `lazy()` that have started. A stream waits for them like for any resource, and leaves what they resolve
+ * to (a component) out of the data it sends: the browser loads the code itself.
+ * @internal
+ */
+export const codeLoads: WeakSet<Promise<unknown>> = /* @__PURE__ */ new WeakSet();
+
 type ComponentFunction<P> = (props: P) => unknown;
 
 /**
@@ -70,6 +77,7 @@ export function lazy<P>(
           throw error;
         },
       );
+      if (__SERVER__) codeLoads.add(pending);
     }
     return pending;
   };

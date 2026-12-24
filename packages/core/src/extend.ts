@@ -225,6 +225,37 @@ export function runInScope<T>(
   }
 }
 
+/**
+ * Runs `fn` without subscribing the running computation to anything `fn` reads. Use it inside an
+ * effect or a memo to read a value without re-running when that value changes. The current owner
+ * is kept, so effects and cleanups created inside `fn` are still owned. The same function as in `@shadow-js/core`.
+ *
+ * @param fn The function to run untracked.
+ * @returns Whatever `fn` returns. An error thrown by `fn` propagates unchanged.
+ * @example
+ * import { untrack, useEffect, useSignal } from "@shadow-js/core";
+ *
+ * const [count, setCount] = useSignal(0);
+ * const [unit] = useSignal("clicks");
+ * useEffect(() => {
+ *   // Re-runs when `count` changes, never when `unit` changes.
+ *   console.log(`${count()} ${untrack(unit)}`);
+ * });
+ * setCount(1);
+ * @see useEvent
+ * @since 1.0.0
+ */
+export function untrack<T>(fn: () => T): T {
+  const listener = rt.listener;
+  if (listener === null) return fn();
+  rt.listener = null;
+  try {
+    return fn();
+  } finally {
+    rt.listener = listener;
+  }
+}
+
 // ---------- reactive cells ----------
 
 /**

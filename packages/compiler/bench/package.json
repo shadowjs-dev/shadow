@@ -12,5 +12,9 @@
     "@babel/core": "7.29.7",
     "babel-preset-solid": "1.9.16",
     "oxc-transform": "0.154.0"
+  },
+  "overrides": {
+    "parse5": "8.1.1",
+    "semver@6": "6.3.2"
   }
 }

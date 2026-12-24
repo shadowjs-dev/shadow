@@ -15,8 +15,8 @@ const URL_ATTRIBUTES = /^(?:href|src|action|formaction|xlink:href|poster|data|va
  */
 const STRING_VALUED = /^(?:aria-|data-|draggable$|spellcheck$|contenteditable$)/;
 
-/** URL prefixes (after normalization) that are never written. */
-const UNSAFE_URL_PREFIXES = /^(?:javascript:|data:text\/html|vbscript:)/;
+/** How a URL that is never written starts, once its control characters are gone. Same as the server. */
+const UNSAFE_URL = /^\s*(?:javascript:|data:\s*text\/html|vbscript:)/i;
 
 /**
  * Throws a TypeError unless `name` is a valid attribute name. Runs for every name, including the
@@ -30,12 +30,7 @@ export function assertAttributeName(name: string): void {
 /** True when the URL would run script: browsers ignore the controls and case that hide the scheme. */
 function isUnsafeUrl(value: string): boolean {
   // C0 and C1 control characters (`\p{Cc}`) are removed: browsers ignore them inside a URL scheme.
-  return UNSAFE_URL_PREFIXES.test(
-    value
-      .replace(/\p{Cc}/gu, "")
-      .trim()
-      .toLowerCase(),
-  );
+  return UNSAFE_URL.test(value.replace(/\p{Cc}/gu, ""));
 }
 
 /**
@@ -43,8 +38,8 @@ function isUnsafeUrl(value: string): boolean {
  * {@link setAttribute}, the head registry and the server renderer share. Use it in a custom renderer
  * before writing a URL that came from user data. URL attributes (`href`, `src`, `action`,
  * `formaction`, `xlink:href`, `poster`, `data`) are unsafe when, after removing control
- * characters, trimming and lowercasing, they start with `javascript:`, `data:text/html` or
- * `vbscript:`. The SVG animation attributes `values`, `from`, `to` and `by` are checked the same way,
+ * characters, in any case and with or without leading spaces, they start with `javascript:`, `data:text/html`
+ * (also with spaces after `data:`) or `vbscript:`. The SVG animation attributes `values`, `from`, `to` and `by` are checked the same way,
  * each `;`-separated entry of `values` on its own. `srcdoc` is not a URL but an HTML document, with the
  * trust of `innerHTML`: no scheme check applies to it, so this returns `false` for it (see {@link setAttribute}).
  *

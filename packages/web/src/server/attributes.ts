@@ -29,13 +29,16 @@ const ENUMERATED_ATTRIBUTES: ReadonlySet<string> = new Set([
   "contenteditable",
 ]);
 
-/** URL prefixes (after normalization) that are never written. Same as the client. */
-const UNSAFE_URL_PREFIXES: readonly string[] = ["javascript:", "data:text/html", "vbscript:"];
+/** How a URL that is never written starts, once its control characters are gone. Same as the client. */
+const UNSAFE_URL = /^\s*(?:javascript:|data:\s*text\/html|vbscript:)/i;
 
 /** Throws a TypeError unless `name` can be written as an attribute name. @internal */
 export function assertAttributeName(name: string): void {
   if (!ATTRIBUTE_NAME.test(name)) {
-    throw invalid("INVALID_ATTRIBUTE_NAME", `"${name}" is not a valid attribute name.`);
+    throw invalid(
+      "INVALID_ATTRIBUTE_NAME",
+      __DEV__ ? `"${name}" is not a valid attribute name.` : "",
+    );
   }
 }
 
@@ -53,20 +56,13 @@ function isStringValued(lowerName: string): boolean {
   );
 }
 
-/** Removes C0 and C1 control characters, which browsers ignore inside a URL scheme. */
-function stripControls(text: string): string {
-  let kept = "";
-  for (const char of text) {
-    const code = char.charCodeAt(0);
-    if (code > 0x1f && (code < 0x7f || code > 0x9f)) kept += char;
-  }
-  return kept;
-}
+/** The C0 and C1 control characters, which browsers ignore inside a URL scheme. */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point.
+const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/g;
 
 /** True when the URL would run script, after the normalization browsers apply. @internal */
 export function isUnsafeUrl(value: string): boolean {
-  const normalized = stripControls(value).trim().toLowerCase();
-  return UNSAFE_URL_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+  return UNSAFE_URL.test(value.replace(CONTROLS, ""));
 }
 
 /** True when `lowerName` carries a URL (or an animated one) and `value` would run script. */
@@ -86,7 +82,10 @@ export function attributeText(lowerName: string, value: unknown): string | null 
 /** Refuses symbols, which have no markup form and would otherwise be coerced silently. */
 function assertNotSymbol(value: unknown): void {
   if (typeof value === "symbol") {
-    throw invalid("UNRECOGNIZED_INSERT_VALUE", "A symbol cannot be an attribute value.");
+    throw invalid(
+      "UNRECOGNIZED_INSERT_VALUE",
+      __DEV__ ? "A symbol cannot be an attribute value." : "",
+    );
   }
 }
 

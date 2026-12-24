@@ -26,6 +26,11 @@ export interface StreamBoundary {
 export interface StreamSink {
   /** Queues `boundary` to be rebuilt when the next resource settles. */
   defer(boundary: StreamBoundary): void;
+  /**
+   * Gives `boundary` up: its content failed, and an error boundary or a reporter took the error. Its fallback stays
+   * for the client. A sink without it gets the error from `rebuild()` instead.
+   */
+  fail?(boundary: StreamBoundary): void;
 }
 
 /**

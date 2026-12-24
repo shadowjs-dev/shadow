@@ -161,7 +161,7 @@ export function ssrElement(
   svg = false,
 ): SsrNode {
   if (typeof tag !== "string" || !TAG_NAME.test(tag)) {
-    throw invalid("INVALID_TAG_NAME", `"${String(tag)}" is not a valid tag name.`);
+    throw invalid("INVALID_TAG_NAME", __DEV__ ? `"${String(tag)}" is not a valid tag name.` : "");
   }
   const lowerTag = tag.toLowerCase();
   // A browser ignores `value` on these: a textarea's value is its content, a select's value is the
@@ -262,6 +262,6 @@ function plainHtml(value: unknown): string {
   if (value === null || value === undefined) return "";
   if (isSsrNode(value)) return value.t;
   if (typeof value === "symbol")
-    throw invalid("UNRECOGNIZED_INSERT_VALUE", "A symbol cannot be innerHTML.");
+    throw invalid("UNRECOGNIZED_INSERT_VALUE", __DEV__ ? "A symbol cannot be innerHTML." : "");
   return String(value);
 }

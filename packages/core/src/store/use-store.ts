@@ -8,8 +8,8 @@ import {
 } from "../extend";
 import { untrack } from "../ownership";
 import { useSignal } from "../signal";
-import { isReservedKey, isWrappable, unwrapValue } from "./nodes";
-import { draftOf, readProxyOf, Transaction } from "./proxies";
+import { isReservedKey, isWrappable, readProxyOf, unwrapValue } from "./nodes";
+import { draftOf, Transaction } from "./proxies";
 import { snapshot } from "./read";
 import { applyReconcile, specOf } from "./reconcile";
 import type { MixedInitial, NotMixed, SetStore, Store, StoreResult } from "./types";
@@ -55,33 +55,25 @@ function rangeKeys(range: { from?: number; to?: number; by?: number }, length: n
   return keys;
 }
 
-/** Appends `items` to `keys` one by one: a spread into `push` overflows the call stack for a long list. */
-function appendKeys(keys: Array<string | number>, items: ReadonlyArray<string | number>): void {
-  for (const item of items) keys.push(item);
-}
-
 /** The keys one path step addresses on `target` (a draft). */
 function stepKeys(target: object, step: unknown, label: string): Array<string | number> {
-  const keys: Array<string | number> = [];
-  if (Array.isArray(target)) {
-    if (typeof step === "number") keys.push(step);
-    else if (typeof step === "function") {
-      const filter = step as (item: unknown, index: number) => boolean;
-      for (let i = 0; i < target.length; i += 1) if (filter(target[i], i)) keys.push(i);
-    } else if (Array.isArray(step)) appendKeys(keys, step as number[]);
-    else if (typeof step === "object" && step !== null)
-      appendKeys(keys, rangeKeys(step, target.length));
-    else
-      throw new TypeError(
-        __DEV__ ? `ShadowStore${label}: bad path step for an array` : "SHADOW_STORE_PATH_ARRAY",
-      );
-  } else if (typeof step === "string" || typeof step === "number") {
-    keys.push(step);
-  } else if (Array.isArray(step)) {
-    appendKeys(keys, step as Array<string | number>);
-  } else {
+  const list = Array.isArray(target);
+  let keys: Array<string | number>;
+  if (typeof step === "number" || (typeof step === "string" && !list)) keys = [step];
+  // A copy: the walk may write to the very array the path was given.
+  else if (Array.isArray(step)) keys = [...(step as Array<string | number>)];
+  else if (!list) {
     throw new TypeError(
       __DEV__ ? `ShadowStore${label}: bad path step for an object` : "SHADOW_STORE_PATH_OBJECT",
+    );
+  } else if (typeof step === "function") {
+    const filter = step as (item: unknown, index: number) => boolean;
+    keys = [];
+    for (let i = 0; i < target.length; i += 1) if (filter(target[i], i)) keys.push(i);
+  } else if (typeof step === "object" && step !== null) keys = rangeKeys(step, target.length);
+  else {
+    throw new TypeError(
+      __DEV__ ? `ShadowStore${label}: bad path step for an array` : "SHADOW_STORE_PATH_ARRAY",
     );
   }
   for (const key of keys) {
@@ -98,14 +90,14 @@ function stepKeys(target: object, step: unknown, label: string): Array<string | 
 
 /** Writes `value` (or the updater's result) at the end of a path, merging plain objects. */
 function applyPath(root: object, path: unknown[], label: string): void {
-  const value = path[path.length - 1];
-  const steps = path.slice(0, -1);
+  const last = path.length - 1;
+  const value = path[last];
   const walk = (target: object, depth: number): void => {
-    for (const key of stepKeys(target, steps[depth], label)) {
+    for (const key of stepKeys(target, path[depth], label)) {
       const holder = target as Record<string | number, unknown>;
-      if (depth === steps.length - 1) {
+      if (depth === last - 1) {
         const previous = holder[key];
-        const spec = typeof value === "function" ? specOf(value) : undefined;
+        const spec = specOf(value);
         if (spec !== undefined) {
           // reconcile(...) at a path diffs only that sub-tree.
           if (isWrappable(previous)) applyReconcile(unwrapValue(previous) as object, spec, label);

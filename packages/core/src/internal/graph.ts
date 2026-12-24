@@ -227,15 +227,22 @@ export class Computation extends Owner implements Source {
 function removeObserver(source: Source, at: number): void {
   const observers = source.observers;
   if (observers === null) return;
-  const last = observers.length - 2;
-  if (at !== last) {
-    const moved = observers[last] as Computation;
-    const movedAt = observers[last + 1] as number;
+  // `pop` is compiled inline, where a write to `length` is a call into the engine.
+  const movedAt = observers.pop() as number;
+  const moved = observers.pop() as Computation;
+  if (at !== observers.length) {
     observers[at] = moved;
     observers[at + 1] = movedAt;
     moved.sources[movedAt + 1] = at;
   }
-  observers.length = last;
+  if (observers.length === 0) source.observers = null;
+  else trim(observers);
+}
+
+/** Gives back the room of a list that was long: `pop` never does, and a write to `length` does. Every 64th entry is enough. */
+function trim(edges: unknown[]): void {
+  const length = edges.length;
+  if ((length & 63) === 62) edges.length = length;
 }
 
 /** Drops every edge from `node` to its sources. */
@@ -246,29 +253,29 @@ export function unlinkSources(node: Computation): void {
 /** Drops the edges from `node` to the sources at index `from` of `node.sources` and later, and truncates the list. */
 function unlinkFrom(node: Computation, from: number): void {
   const sources = node.sources;
-  if (sources.length <= from) return;
-  for (let i = sources.length - 2; i >= from; i -= 2) {
-    // The index in the source is read each time: removing an edge may move this node's pair in another source.
-    removeObserver(sources[i] as Source, sources[i + 1] as number);
+  while (sources.length > from) {
+    const at = sources.pop() as number;
+    removeObserver(sources.pop() as Source, at);
+    trim(sources);
   }
-  sources.length = from;
 }
 
 /**
- * The array with the pair `first`, `second` appended: a new array of exactly the right size while short (`new Array(n)`
- * allocates the backing store at that size, where `push` on a short array reserves room for sixteen), the same array
- * grown by `push` from sixteen entries on.
+ * The array with the pair `first`, `second` appended. While short, its room doubles (`new Array(n)` allocates the backing
+ * store at that size and a shorter `length` keeps it, where `push` on a full short array reserves room for sixteen more);
+ * from sixteen entries on, `push` grows it.
  */
 function withEdge<T>(array: Array<T | number>, first: T, second: number): Array<T | number> {
   const length = array.length;
-  if (length >= 16) {
+  if (length > 8 || (length & (length - 1)) !== 0) {
     array.push(first, second);
     return array;
   }
-  const next = new Array<T | number>(length + 2);
+  const next = new Array<T | number>(length * 2);
   for (let i = 0; i < length; i += 1) next[i] = array[i] as T | number;
   next[length] = first;
   next[length + 1] = second;
+  if (length > 2) next.length = length + 2;
   return next;
 }
 
@@ -420,10 +427,12 @@ export function markObservers(source: Source): void {
         if (observer.kind === KIND_EFFECT) {
           if (previous < next) observer.state = next;
           if (previous === CLEAN) enqueue(observer);
-          else if (!rt.inTransition) rt.hooks?.promote(observer);
-        } else if (previous < next) {
-          observer.state = next;
-          if (previous === CLEAN && observer.observers !== null && observer.observers.length > 0) {
+          else rt.hooks?.promote(observer);
+        } else {
+          if (previous < next) observer.state = next;
+          // A stale memo told its readers when it became stale, so the walk stops there. Once there are transitions
+          // they decide: an urgent write goes on through a memo that a transition made stale.
+          if (rt.hooks?.passes(observer, previous === CLEAN) ?? previous === CLEAN) {
             markStack.push(observer);
           }
         }
@@ -435,10 +444,8 @@ export function markObservers(source: Source): void {
   }
 }
 
-// Scratch frames for updateIfNecessary; entries above `frameTop` are dead.
-const frameNodes: Computation[] = [];
-const frameIndex: number[] = [];
-let frameTop = 0;
+// Scratch frames for updateIfNecessary, as pairs: a node, and the position it reached in its sources.
+const frames: Array<Computation | number> = [];
 
 /**
  * Brings `root` up to date: verifies stale sources oldest-first and recomputes only nodes whose
@@ -448,19 +455,16 @@ let frameTop = 0;
  */
 export function updateIfNecessary(root: Computation, eagerSources = false): void {
   if (root.state === CLEAN) return;
-  const base = frameTop;
-  frameNodes[frameTop] = root;
-  frameIndex[frameTop] = 0;
-  frameTop += 1;
+  const base = frames.length;
+  frames.push(root, 0);
   root.flags |= FLAG_REFRESHING;
   try {
-    while (frameTop > base) {
-      const at = frameTop - 1;
-      const node = frameNodes[at] as Computation;
+    walk: while (frames.length > base) {
+      const at = frames.length - 1;
+      const node = frames[at - 1] as Computation;
       if (node.state === CHECK || (node.state === DIRTY && eagerSources)) {
         const sources = node.sources;
-        let cursor = frameIndex[at] as number;
-        let descended = false;
+        let cursor = frames[at] as number;
         while (cursor < sources.length) {
           const source = sources[cursor] as Source;
           cursor += 2;
@@ -476,29 +480,25 @@ export function updateIfNecessary(root: Computation, eagerSources = false): void
             if (node.state === DIRTY) break;
             continue;
           }
-          frameIndex[at] = cursor;
-          frameNodes[frameTop] = dependency;
-          frameIndex[frameTop] = 0;
-          frameTop += 1;
+          frames[at] = cursor;
+          frames.push(dependency, 0);
           dependency.flags |= FLAG_REFRESHING;
-          descended = true;
-          break;
+          continue walk;
         }
-        if (descended) continue;
       }
       if (node.state === DIRTY) recompute(node);
       else node.state = CLEAN;
       node.flags &= ~FLAG_REFRESHING;
-      frameTop -= 1;
+      frames.pop();
+      frames.pop();
+      trim(frames);
     }
   } finally {
     // An exception leaves frames on the stack: they must not stay marked as being refreshed.
-    for (let i = base; i < frameTop; i += 1) {
-      (frameNodes[i] as Computation).flags &= ~FLAG_REFRESHING;
+    while (frames.length > base) {
+      frames.pop();
+      (frames.pop() as Computation).flags &= ~FLAG_REFRESHING;
     }
-    frameNodes.length = base;
-    frameIndex.length = base;
-    frameTop = base;
   }
 }
 
@@ -519,8 +519,9 @@ export function refreshAncestors(node: Computation): boolean {
   let stale: Computation[] | undefined;
   for (let owner = node.parent; owner !== null; owner = owner.parent) {
     if (
+      // The cheap test first: this runs for every ancestor of every effect, and a plain owner has no state.
+      (owner as Computation).state > CLEAN &&
       owner instanceof Computation &&
-      owner.state !== CLEAN &&
       (owner.flags & (FLAG_RUNNING | FLAG_REFRESHING)) === 0
     ) {
       stale ??= [];
@@ -557,7 +558,9 @@ export function readSignal<T>(signal: Signal<T>): T {
 /** Reads a memo: refreshes it if stale, tracks it, rethrows its stored error. */
 export function readMemo<T>(memo: Computation): T {
   if ((memo.flags & FLAG_RUNNING) !== 0) throw new ShadowError("CYCLE_DETECTED");
-  if (memo.state !== CLEAN && refreshAncestors(memo)) {
+  // More than once only for a memo whose run writes its own source: the reader gets the value it settles on. One that
+  // never settles is left stale after DEEP_LIMIT runs.
+  for (let run = 0; run < DEEP_LIMIT && memo.state !== CLEAN && refreshAncestors(memo); run += 1) {
     if (memo.state === DIRTY && rt.nesting < DEEP_LIMIT) recompute(memo);
     else updateIfNecessary(memo, rt.nesting >= DEEP_LIMIT);
   }
@@ -622,7 +625,7 @@ export function recompute(node: Computation): void {
     unlinkFrom(node, (node.flags & FLAG_DISPOSED) !== 0 ? 0 : node.trackIndex);
   }
 
-  let changed = true;
+  let changed: boolean | undefined = true;
   if (node.kind === KIND_MEMO) changed = settleMemo(node, result, failed, failure);
   else settleEffect(node, result, failed, failure);
   if (__DEV__) {
@@ -631,16 +634,14 @@ export function recompute(node: Computation): void {
       node,
       startedAt,
       performance.now() - startedAt,
-      changed,
+      changed === true,
       sourcesOf(node),
     );
   }
   // The body disposed its own owner and kept going, or teardown left uncaught errors to throw once settled.
   if ((node.flags & FLAG_DISPOSED) !== 0) clearOwned(node);
-  if (rt.uncaught.length > 0) {
-    rt.disposing += 1;
-    finishDisposal();
-  }
+  rt.disposing += 1;
+  finishDisposal();
 }
 
 /**
@@ -659,53 +660,44 @@ export function isEqual<T>(equals: (prev: T, next: T) => boolean, prev: T, next:
   }
 }
 
-/** Stores a memo's result; says whether its value changed (observers were told). */
+/** Stores a memo's result. Development builds also return whether its value changed, for the devtools report. */
 function settleMemo(
   node: Computation,
   result: unknown,
   failed: boolean,
   failure: unknown,
-): boolean {
+): boolean | undefined {
   // A suspended memo keeps its previous value: its readers see nothing change until it resumes.
-  if (failed && trySuspend(node, failure)) return false;
+  if (failed && trySuspend(node, failure)) return undefined;
   const first = (node.flags & FLAG_UNINIT) !== 0;
   const hadError = (node.flags & FLAG_HAS_ERROR) !== 0;
   node.flags &= ~(FLAG_UNINIT | FLAG_HAS_ERROR);
   node.error = undefined;
-  let changed: boolean;
-  if (failed) {
-    // A memo that fails inside a boundary reports to it and keeps its previous value (unless the handler rethrows).
-    if (hasErrorHandler(node)) {
-      try {
-        handleError(failure, node);
-        return false;
-      } catch (unhandled) {
-        failure = unhandled;
-      }
+  let changed = true;
+  try {
+    if (failed) {
+      // A memo that fails inside a boundary reports to it and keeps its previous value (unless the handler rethrows).
+      if (!hasErrorHandler(node)) throw failure;
+      handleError(failure, node);
+      return undefined;
     }
-    node.flags |= FLAG_HAS_ERROR;
-    node.error = failure;
-    changed = true;
-  } else {
     const equals = node.equals;
-    try {
-      changed = first || hadError || equals === false || !isEqual(equals, node.value, result);
-      if (changed) node.value = result;
-    } catch (comparatorError) {
-      // A throwing comparator is a failing memo, not a wedged graph: readers see the error.
-      node.flags |= FLAG_HAS_ERROR;
-      node.error = comparatorError;
-      changed = true;
-    }
+    changed = first || hadError || equals === false || !isEqual(equals, node.value, result);
+    if (changed) node.value = result;
+  } catch (error) {
+    // The memo's own error, the one its handler threw, or the comparator's: a failing memo, not a wedged graph.
+    // Its readers see the error.
+    node.flags |= FLAG_HAS_ERROR;
+    node.error = error;
   }
-  if (changed && !first && node.observers !== null) {
-    const observers = node.observers;
+  const observers = node.observers;
+  if (changed && !first && observers !== null) {
     for (let i = 0; i < observers.length; i += 2) {
       const observer = observers[i] as Computation;
       if (observer.state === CHECK) observer.state = DIRTY;
     }
   }
-  return changed;
+  return __DEV__ ? changed : undefined;
 }
 
 function settleEffect(node: Computation, result: unknown, failed: boolean, failure: unknown): void {

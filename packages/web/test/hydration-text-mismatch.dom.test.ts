@@ -101,6 +101,22 @@ describe("hydration text check", () => {
     expect(el.textContent).toBe("hello Bob world");
   });
 
+  it("[HYD-TXT-20] a line break the HTML parser rewrote is not reported, and other text still is", async () => {
+    const mod = await load<{ App: (props: { v: Value }) => unknown }>(
+      "export const App = (props) => <p>{props.v()}</p>;",
+    );
+    hydrate(
+      () => createComponent(mod.App, { v: () => "a\r\nb\rc" }),
+      host('<p data-hk="0-0-0"><!--[-->a\nb\nc<!--]--></p>'),
+    );
+    expect(takeWarnings()).toEqual([]);
+    hydrate(
+      () => createComponent(mod.App, { v: () => "a\r\nb" }),
+      host('<p data-hk="0-0-0"><!--[-->a b<!--]--></p>'),
+    );
+    expect(takeWarnings()).toHaveLength(1);
+  });
+
   it("[HYD-TXT-3] escaped entities compare as their decoded DOM text, so equal text is silent", async () => {
     const mod = await load<{ App: (props: { v: Value }) => unknown }>(
       "export const App = (props) => <p>{props.v()}</p>;",

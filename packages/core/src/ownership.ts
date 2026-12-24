@@ -5,12 +5,13 @@ import {
   disposeOwner,
   type ErrorHandler,
   handleError,
-  isTracking,
   Owner,
   runInScope,
   ShadowError,
   warn,
 } from "./extend";
+
+export { untrack } from "./extend";
 
 export type { Owner };
 
@@ -70,32 +71,6 @@ function listRoot(root: Owner): void {
   if (!listed && registry.size >= MAX_LISTED_COPIES) return;
   registry.set(COPY, (registry.get(COPY) ?? 0) + 1);
   addCleanup(root, releaseRoot);
-}
-
-const UNTRACK_SCOPE = { listener: null } as const;
-
-/**
- * Runs `fn` without subscribing the running computation to anything `fn` reads. Use it inside an
- * effect or a memo to read a value without re-running when that value changes. The current owner
- * is kept, so effects and cleanups created inside `fn` are still owned.
- *
- * @param fn The function to run untracked.
- * @returns Whatever `fn` returns. An error thrown by `fn` propagates unchanged.
- * @example
- * import { untrack, useEffect, useSignal } from "@shadow-js/core";
- *
- * const [count, setCount] = useSignal(0);
- * const [unit] = useSignal("clicks");
- * useEffect(() => {
- *   // Re-runs when `count` changes, never when `unit` changes.
- *   console.log(`${count()} ${untrack(unit)}`);
- * });
- * setCount(1);
- * @see useEvent
- * @since 1.0.0
- */
-export function untrack<T>(fn: () => T): T {
-  return isTracking() ? runInScope(UNTRACK_SCOPE, fn) : fn();
 }
 
 /**

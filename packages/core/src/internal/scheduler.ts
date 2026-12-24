@@ -1,10 +1,10 @@
 import { DEVTOOLS_EVENT, report } from "./devtools";
 import { ShadowError, warn } from "./diagnostics";
-import { DIRTY, FLAG_DISPOSED, FLAG_PARKED, FLAG_QUEUED, FLAG_TRANSITION } from "./flags";
+import { CLEAN, DIRTY, FLAG_DISPOSED, FLAG_PARKED, FLAG_QUEUED, FLAG_TRANSITION } from "./flags";
 import type { Computation } from "./graph";
 import { recompute, refreshAncestors, updateIfNecessary } from "./graph";
-import { handleError } from "./owner";
-import { clearQueues, hasPending, renderQueue, userQueue } from "./queue";
+import { handleError, throwUncaught } from "./owner";
+import { hasPending, renderQueue, userQueue } from "./queue";
 import { rt } from "./state";
 
 /**
@@ -39,10 +39,40 @@ export function runQueued(effect: Computation): void {
   }
 }
 
+/**
+ * Empties `queue`. Its effects go back to CLEAN, so the next write can notify (and queue) them again, and the stale
+ * memos they read are brought up to date: a memo that is stale already would not pass that notice on.
+ * @internal
+ */
+export function dropQueue(queue: Computation[]): void {
+  for (const effect of queue) {
+    effect.flags &= ~(FLAG_QUEUED | FLAG_TRANSITION);
+    effect.state = CLEAN;
+    // An edge array holds numbers too, and a signal has no state: neither compares as stale.
+    for (const source of effect.sources as Computation[]) {
+      if (source.state > CLEAN && refreshAncestors(source)) updateIfNecessary(source, true);
+    }
+  }
+  queue.length = 0;
+}
+
+/**
+ * Drops everything queued (used when a flush is aborted by the loop guard).
+ * @internal
+ */
+export function clearQueues(): void {
+  dropQueue(renderQueue);
+  dropQueue(userQueue);
+  rt.hooks?.clear();
+}
+
 /** Runs every queued effect of one phase, parents before children, siblings by creation. */
 function drain(queue: Computation[], loop: { last: Computation | null } | undefined): number {
   const batch = queue.splice(0, queue.length);
-  if (batch.length > 1) batch.sort(byCreation);
+  // Effects are queued in order most of the time, and checking that costs far less than sorting a sorted list.
+  if (batch.some((effect, i) => i > 0 && byCreation(batch[i - 1] as Computation, effect) > 0)) {
+    batch.sort(byCreation);
+  }
   for (const effect of batch) {
     effect.flags &= ~FLAG_QUEUED;
     if ((effect.flags & FLAG_DISPOSED) !== 0) continue;
@@ -57,15 +87,6 @@ function drain(queue: Computation[], loop: { last: Computation | null } | undefi
     runQueued(effect);
   }
   return batch.length;
-}
-
-function raise(errors: unknown[]): void {
-  const [first] = errors;
-  if (errors.length === 1) throw first;
-  throw new AggregateError(
-    errors,
-    __DEV__ ? "Several errors were thrown while flushing effects." : "SHADOW_FLUSH_ERRORS",
-  );
 }
 
 /**
@@ -115,11 +136,9 @@ export function flush(): void {
     rt.flushing = false;
     if (__DEV__) report(DEVTOOLS_EVENT.FLUSH_END, runs);
   }
-  const errors = rt.uncaught;
-  if (errors.length > 0) {
-    rt.uncaught = [];
-    raise(errors);
-  }
+  throwUncaught(
+    __DEV__ ? "Several errors were thrown while flushing effects." : "SHADOW_FLUSH_ERRORS",
+  );
 }
 
 /**

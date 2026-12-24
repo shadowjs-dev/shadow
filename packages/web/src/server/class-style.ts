@@ -4,7 +4,7 @@ import { escapeHtml, resolveValue } from "./escape";
 import { isSsrNode } from "./node";
 
 /** A CSS property name: a custom property, or a lower-case name with an optional vendor dash. */
-const CSS_PROPERTY = /^(--[A-Za-z0-9_-]+|-?[a-z][a-z0-9-]*)$/;
+const CSS_PROPERTY = /^(--[\w-]+|-?[a-z][a-z\d-]*)$/;
 
 /**
  * Appends the class names found in `root` to `parts`, clsx-style. Iterative: array nesting depth
@@ -37,7 +37,7 @@ export function collectClasses(root: unknown, parts: string[]): void {
     } else if (typeof item === "number") {
       if (item !== 0 && !Number.isNaN(item)) parts.push(String(item));
     } else if (typeof item === "symbol") {
-      throw invalid("UNRECOGNIZED_INSERT_VALUE", "A symbol cannot be a class name.");
+      throw invalid("UNRECOGNIZED_INSERT_VALUE", __DEV__ ? "A symbol cannot be a class name." : "");
     } else if (item !== null && typeof item === "object") {
       const record = item as Record<string, unknown>;
       for (const key of Object.keys(record)) {
@@ -85,88 +85,93 @@ export function ssrClass(value: unknown): string {
 /** Converts a camelCase style name to CSS, keeping custom properties; `ms` gets its dash. @internal */
 export function toCssProperty(name: string): string {
   if (name.startsWith("--")) return name;
-  const kebab = name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
-  return kebab.startsWith("ms-") ? `-${kebab}` : kebab;
+  return name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`).replace(/^ms-/, "-ms-");
+}
+
+/** A value without any of these holds nothing that could end a declaration, or hide its end. */
+const CSS_SPECIAL = /[^-\w#%,. ]/;
+
+/**
+ * The parts of a value, each read as one: a string, a comment, an address without quotes (it ends at the first `)`,
+ * whatever it holds), a name with the `(` it calls, or any other character. One that is left open takes the rest.
+ */
+const CSS_PARTS =
+  /(["'])(?:\\.|(?!\1)[^\\\n])*(?:\1|.*)|\/\*(?:.*?\*\/|.*)|url\((?![ \t\n]*["'])(?:[^)\\]|\\.)*\)?|(?:[-\w#@\x80-\uffff]|\\(?:[\da-f]+\s?|[^\n]))+(\()?|\\.*|./gis;
+
+/** What opens a block, each before what closes it. */
+const CSS_BLOCKS = "()[]{}";
+
+/**
+ * True when a value cannot end its own declaration. A `;`, `{` or `}` outside quotes, comments and
+ * parentheses would start another declaration or rule, so such a value is dropped. A quote, comment, bracket or
+ * parenthesis left open is dropped too, because it would swallow the declarations after it. The value is read as a
+ * browser reads it: a line break ends a string, a comment hides quotes, and a quote inside `url(...)` is no string.
+ * @internal
+ */
+export function isSafeCssValue(value: string): boolean {
+  if (!CSS_SPECIAL.test(value)) return true;
+  // A NUL marks the end: it is a part of its own only when nothing before it was left open.
+  const text = `${value.replace(/\r\n?|\f/g, "\n")}\0`;
+  const closers: (string | undefined)[] = [];
+  for (const { 0: part, 2: call, index } of text.matchAll(CSS_PARTS)) {
+    const top = closers.length < 1;
+    if (part.endsWith("\0")) return top && index === text.length - 1;
+    // A function whose name is spelled with escapes may be `url`.
+    if (call === undefined ? top && ";{}".includes(part) : part.includes("\\")) return false;
+    const block = CSS_BLOCKS.indexOf(call ?? part);
+    if (block % 2 === 0) closers.push(CSS_BLOCKS[block + 1]);
+    // One that closes nothing is only a mistake; one that closes the wrong block hides where the value ends.
+    else if (block > 0 && !top && closers.pop() !== part) return false;
+  }
+  return false;
 }
 
 /**
- * True when a value cannot end its own declaration. A `;`, `{` or `}` outside quotes and
- * parentheses would start another declaration or rule, so such a value is dropped. Unbalanced
- * quotes or parentheses are dropped too, because they would swallow the declarations after them.
+ * The declarations of a style value as raw (unescaped) CSS text, joined with `;`, or "" when there are none. Later
+ * declarations win in CSS, so earlier and later sources can be combined in order.
  * @internal
  */
-export function isSafeCssValue(text: string): boolean {
-  let quote = "";
-  let depth = 0;
-  let escaped = false;
-  for (const char of text) {
-    if (escaped) {
-      escaped = false;
-    } else if (char === "\\") {
-      escaped = true;
-    } else if (quote !== "") {
-      if (char === quote) quote = "";
-    } else if (char === '"' || char === "'") {
-      quote = char;
-    } else if (char === "(") {
-      depth += 1;
-    } else if (char === ")") {
-      depth = Math.max(0, depth - 1);
-    } else if ((char === ";" || char === "{" || char === "}") && depth === 0) {
-      return false;
-    }
-  }
-  return quote === "" && depth === 0 && !escaped;
-}
-
-/** Declarations for one style source, appended to `out` as raw (unescaped) CSS text. */
-function collectDeclarations(source: unknown, out: string[]): void {
+export function styleText(source: unknown): string {
   const value = resolveValue(source);
-  if (value === null || value === undefined || value === false) return;
-  if (typeof value === "string") {
-    if (value !== "") out.push(value);
-    return;
-  }
+  if (value === null || value === undefined || value === false) return "";
+  if (typeof value === "string") return value;
   if (typeof value !== "object" || isSsrNode(value)) {
     throw invalid(
       "UNRECOGNIZED_INSERT_VALUE",
-      "A style must be a string, an object or an array of them.",
+      __DEV__ ? "A style must be a string, an object or an array of them." : "",
     );
   }
+  const declarations: string[] = [];
   if (Array.isArray(value)) {
     for (const item of value) {
       const resolved = resolveValue(item);
       if (Array.isArray(resolved)) {
         throw new TypeError("ssrStyle(): a style array may not contain another array.");
       }
-      collectDeclarations(resolved, out);
+      const text = styleText(resolved);
+      if (text !== "") declarations.push(text);
     }
-    return;
+  } else {
+    for (const key of Object.keys(value)) {
+      const property = toCssProperty(key);
+      if (!CSS_PROPERTY.test(property)) {
+        throw invalid(
+          "INVALID_STYLE_PROPERTY",
+          __DEV__ ? `"${key}" is not a valid CSS property name.` : "",
+        );
+      }
+      const resolved = resolveValue(Reflect.get(value, key));
+      if (resolved === null || resolved === undefined || resolved === false) continue;
+      if (typeof resolved === "symbol") {
+        throw invalid(
+          "UNRECOGNIZED_INSERT_VALUE",
+          __DEV__ ? "A symbol cannot be a style value." : "",
+        );
+      }
+      const text = cssValueText(property, resolved);
+      if (isSafeCssValue(text)) declarations.push(`${property}:${text}`);
+    }
   }
-  for (const key of Object.keys(value)) {
-    const property = toCssProperty(key);
-    if (!CSS_PROPERTY.test(property)) {
-      throw invalid("INVALID_STYLE_PROPERTY", `"${key}" is not a valid CSS property name.`);
-    }
-    const resolved = resolveValue(Reflect.get(value, key));
-    if (resolved === null || resolved === undefined || resolved === false) continue;
-    if (typeof resolved === "symbol") {
-      throw invalid("UNRECOGNIZED_INSERT_VALUE", "A symbol cannot be a style value.");
-    }
-    const text = cssValueText(property, resolved);
-    if (!isSafeCssValue(text)) continue;
-    out.push(`${property}:${text}`);
-  }
-}
-
-/**
- * The declarations of a style value, joined with `;`, or "" when there are none. Later
- * declarations win in CSS, so earlier and later sources can be combined in order.
- * @internal
- */
-export function styleText(value: unknown): string {
-  const declarations: string[] = [];
-  collectDeclarations(value, declarations);
   return declarations.join(";");
 }
 
@@ -180,7 +185,7 @@ export function styleText(value: unknown): string {
  * `-ms-transform`), kebab-case, or custom properties (`--gap`, kept). `null`, `undefined` and `false`
  * values are skipped; a number is in pixels unless it is `0`, the property is unitless (`opacity`,
  * `zIndex`, ...) or a custom property, as in React. A value that could end its own declaration (a
- * `;`, `{` or `}` outside quotes and parentheses, or an unbalanced quote or parenthesis) is dropped.
+ * `;`, `{` or `}` outside quotes, comments and parentheses, or one of those left open) is dropped.
  * @returns Markup such as `' style="color:red"'` (HTML-escaped), or `""` when there is nothing to
  * write.
  * @throws TypeError `INVALID_STYLE_PROPERTY` for an invalid property name, `UNRECOGNIZED_INSERT_VALUE`

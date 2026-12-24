@@ -1,5 +1,7 @@
 //! React spellings of attributes and events, resolved at build time so the runtime pays nothing.
 
+use std::borrow::Cow;
+
 /// SVG presentation attributes whose camelCase React spelling has a hyphenated SVG name.
 const SVG_HYPHENATED: &[&str] = &[
     "alignment-baseline",
@@ -88,25 +90,25 @@ const SVG_HYPHENATED: &[&str] = &[
 /// assert_eq!(attribute_name("xlinkHref", true), "xlink:href");
 /// ```
 #[must_use]
-pub fn attribute_name(name: &str, svg: bool) -> String {
+pub fn attribute_name(name: &str, svg: bool) -> Cow<'_, str> {
     match name {
-        "className" => return "class".to_string(),
-        "htmlFor" => return "for".to_string(),
-        "httpEquiv" => return "http-equiv".to_string(),
-        "acceptCharset" => return "accept-charset".to_string(),
+        "className" => return Cow::Borrowed("class"),
+        "htmlFor" => return Cow::Borrowed("for"),
+        "httpEquiv" => return Cow::Borrowed("http-equiv"),
+        "acceptCharset" => return Cow::Borrowed("accept-charset"),
         _ => {}
     }
     if !svg {
-        return name.to_lowercase();
+        return lowercase(name);
     }
     if name.contains(':') {
-        return name.to_string();
+        return Cow::Borrowed(name);
     }
     for prefix in ["xlink", "xml"] {
         if let Some(rest) = name.strip_prefix(prefix)
             && rest.starts_with(|c: char| c.is_ascii_uppercase())
         {
-            return format!("{prefix}:{}", lower_first(rest));
+            return Cow::Owned(format!("{prefix}:{}", lower_first(rest)));
         }
     }
     let mut hyphenated = String::with_capacity(name.len() + 4);
@@ -119,9 +121,21 @@ pub fn attribute_name(name: &str, svg: bool) -> String {
         }
     }
     if SVG_HYPHENATED.binary_search(&hyphenated.as_str()).is_ok() {
-        hyphenated
+        Cow::Owned(hyphenated)
     } else {
-        name.to_string()
+        Cow::Borrowed(name)
+    }
+}
+
+/// `name` in lower case: itself when it already is, as almost every attribute name.
+pub(crate) fn lowercase(name: &str) -> Cow<'_, str> {
+    if name
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.to_lowercase())
     }
 }
 
@@ -289,7 +303,11 @@ const HANDLER_EVENTS: &[&str] = &[
 /// ```
 #[must_use]
 pub fn is_event_handler_attribute(name: &str) -> bool {
-    let lower = name.to_lowercase();
+    // No other character has `o` or `n` as its lower case, so most names end here.
+    if !matches!(name.as_bytes(), [b'o' | b'O', b'n' | b'N', ..]) {
+        return false;
+    }
+    let lower = lowercase(name);
     let Some(event) = lower.strip_prefix("on") else {
         return false;
     };

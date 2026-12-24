@@ -95,6 +95,23 @@ describe("classList()", () => {
     expect(node.classList.contains("y")).toBe(true);
   });
 
+  it("[CLS-14] a class that two keys list stays until both are off, whatever their order", () => {
+    for (const keys of [
+      ["btn primary", "btn quiet"],
+      ["btn quiet", "btn primary"],
+    ] as const) {
+      const [first, second] = keys;
+      const node = el();
+      let prev = classList(node, { [first]: true, [second]: false });
+      prev = classList(node, { [first]: false, [second]: true }, prev);
+      expect(node.className).toBe(second);
+      prev = classList(node, { [second]: true }, prev);
+      expect(node.className).toBe(second);
+      classList(node, {}, prev);
+      expect(node.className).toBe("");
+    }
+  });
+
   it("[CLS-13] keys that disappeared from the object are removed", () => {
     const node = el();
     const first = classList(node, { gone: true, kept: true });

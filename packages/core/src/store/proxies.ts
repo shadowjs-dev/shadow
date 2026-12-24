@@ -1,18 +1,12 @@
-import { isTracking } from "../extend";
 import {
   deleteRaw,
+  describeChild,
+  hidesPrototype,
   isReservedKey,
-  isWrappable,
-  nodeOf,
   RAW,
-  trackElements,
-  trackKeys,
-  trackProperty,
+  readProp,
   writeRaw,
 } from "./nodes";
-
-/** Internal protocol shared with `list.ts` (zero cross-module import) for bulk array reads. */
-const TRACK_ARRAY = Symbol.for("shadow.array");
 
 /**
  * One `setStore` call. Drafts made for it are cached here, so a draft object keeps its identity
@@ -20,119 +14,14 @@ const TRACK_ARRAY = Symbol.for("shadow.array");
  */
 export class Transaction {
   readonly label: string;
-  open: boolean;
-  readonly drafts: Map<object, object>;
-  readonly handler: ProxyHandler<object>;
+  open = true;
+  readonly drafts: Map<object, object> = new Map();
+  readonly handler: ProxyHandler<object> = draftHandler(this);
 
   constructor(label: string) {
     this.label = label;
-    this.open = true;
-    this.drafts = new Map();
-    this.handler = draftHandler(this);
   }
 }
-
-function readOnly(key: string | symbol): TypeError {
-  return new TypeError(
-    __DEV__
-      ? `ShadowStore: the store is read-only; ${typeof key === "symbol" ? key.toString() : `"${key}"`} can only be changed inside setStore((draft) => ...)`
-      : "SHADOW_STORE_READ_ONLY",
-  );
-}
-
-/**
- * Reads `key` on `target` and wraps wrappable own writable values with `wrap`. Primitive reads
- * return immediately after `Reflect.get`, avoiding `Object.hasOwn` and descriptor allocations.
- */
-function readProp(
-  target: object,
-  key: string,
-  receiver: object | undefined,
-  wrap: (raw: object) => object,
-): unknown {
-  const value: unknown =
-    receiver !== undefined ? Reflect.get(target, key, receiver) : Reflect.get(target, key);
-  if (!isWrappable(value) || !Object.hasOwn(target, key)) return value;
-  const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
-  if (
-    descriptor === undefined ||
-    (receiver !== undefined && descriptor.get !== undefined) ||
-    (descriptor.configurable === false && descriptor.writable === false)
-  ) {
-    return value;
-  }
-  return wrap(value);
-}
-
-/** Descriptor passthrough that wraps the value the same way `get` does. */
-function describeChild(
-  target: object,
-  key: string | symbol,
-  wrap: (raw: object) => object,
-): PropertyDescriptor | undefined {
-  const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
-  if (descriptor === undefined || typeof key === "symbol") return descriptor;
-  // Only a property that can never change must report its own value (a proxy invariant). One that is
-  // sealed but writable reports the view, as reading it does: the raw object would let a caller change
-  // the store with no notification.
-  if (descriptor.configurable === false && descriptor.writable !== true) return descriptor;
-  const value: unknown = descriptor.value;
-  if (!isWrappable(value)) return descriptor;
-  return { ...descriptor, value: wrap(value) };
-}
-
-/** `__proto__` is only reachable through the prototype chain, so the store never exposes it. */
-function hidesPrototype(target: object, key: string): boolean {
-  return key === "__proto__" && !Object.hasOwn(target, key);
-}
-
-/** Read-only handler: every read subscribes the running computation to the property it touches. */
-const READ_HANDLER: ProxyHandler<object> = {
-  get(target, key, receiver) {
-    if (typeof key === "symbol") {
-      if (key === TRACK_ARRAY && Array.isArray(target) && !Object.isFrozen(target)) {
-        if (isTracking()) trackElements(nodeOf(target));
-        const len = target.length;
-        const out = new Array<unknown>(len);
-        for (let i = 0; i < len; i += 1) {
-          const item: unknown = target[i];
-          out[i] = isWrappable(item) ? readProxyOf(item) : item;
-        }
-        return out;
-      }
-      return Reflect.get(target, key);
-    }
-    if (hidesPrototype(target, key)) return undefined;
-    if (isTracking()) trackProperty(nodeOf(target), key);
-    return readProp(target, key, receiver, readProxyOf);
-  },
-  has(target, key) {
-    if (typeof key !== "symbol" && isTracking()) trackProperty(nodeOf(target), key);
-    return Reflect.has(target, key);
-  },
-  ownKeys(target) {
-    if (isTracking()) trackKeys(nodeOf(target));
-    return Reflect.ownKeys(target);
-  },
-  getOwnPropertyDescriptor(target, key) {
-    return describeChild(target, key, readProxyOf);
-  },
-  set(_target, key) {
-    throw readOnly(key);
-  },
-  deleteProperty(_target, key) {
-    throw readOnly(key);
-  },
-  defineProperty(_target, key) {
-    throw readOnly(key);
-  },
-  setPrototypeOf() {
-    throw readOnly("[[Prototype]]");
-  },
-  preventExtensions() {
-    throw readOnly("[[Extensible]]");
-  },
-};
 
 /** Draft handler for one transaction: writes go through the notifying helpers. */
 function draftHandler(tx: Transaction): ProxyHandler<object> {
@@ -199,17 +88,6 @@ function draftHandler(tx: Transaction): ProxyHandler<object> {
       );
     },
   };
-}
-
-/** Returns the read-only proxy of a raw object. The same raw object always yields the same proxy. */
-export function readProxyOf(raw: object): object {
-  const node = nodeOf(raw);
-  if (node.proxy === null) {
-    const proxy = new Proxy(raw, READ_HANDLER);
-    RAW.set(proxy, raw);
-    node.proxy = proxy;
-  }
-  return node.proxy;
 }
 
 /** Returns the draft proxy of a raw object for one transaction. */

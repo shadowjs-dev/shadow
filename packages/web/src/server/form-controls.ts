@@ -13,7 +13,10 @@ import { SsrNode } from "./node";
 /** Text of a value for a textarea: null and undefined are empty, everything else is its string. */
 function valueText(value: unknown): string {
   if (typeof value === "symbol") {
-    throw invalid("UNRECOGNIZED_INSERT_VALUE", "A symbol cannot be a form control value.");
+    throw invalid(
+      "UNRECOGNIZED_INSERT_VALUE",
+      __DEV__ ? "A symbol cannot be a form control value." : "",
+    );
   }
   return value === null || value === undefined ? "" : String(value);
 }

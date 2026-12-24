@@ -1,5 +1,7 @@
 //! Text helpers for JSX: whitespace rules, HTML escaping and property keys.
 
+use std::borrow::Cow;
+
 use crate::entities::decode_html_strict;
 use crate::jsutil::{is_ascii_identifier, json_string};
 
@@ -26,16 +28,16 @@ pub fn clean_jsx_text(raw: &str) -> String {
     let last = lines.len().saturating_sub(1);
     let mut out = String::with_capacity(decoded.len());
     for (index, line) in lines.iter().enumerate() {
-        let mut text: String = if line.contains('\t') {
-            line.replace('\t', " ")
+        let mut text = if line.contains('\t') {
+            Cow::Owned(line.replace('\t', " "))
         } else {
-            (*line).to_string()
+            Cow::Borrowed(*line)
         };
         if index != 0 {
-            text = text.trim_start_matches(' ').to_string();
+            text = trimmed(text, |text| text.trim_start_matches(' '));
         }
         if index != last {
-            text = text.trim_end_matches(' ').to_string();
+            text = trimmed(text, |text| text.trim_end_matches(' '));
         }
         if !text.is_empty() {
             out.push_str(&text);
@@ -48,6 +50,14 @@ pub fn clean_jsx_text(raw: &str) -> String {
 }
 
 /// Splits like `text.split(/\r\n|\n|\r/)`.
+/// `text` without what `trim` takes off, copied only when it was a copy before.
+fn trimmed<'t>(text: Cow<'t, str>, trim: impl Fn(&str) -> &str) -> Cow<'t, str> {
+    match text {
+        Cow::Borrowed(text) => Cow::Borrowed(trim(text)),
+        Cow::Owned(text) => Cow::Owned(trim(&text).to_string()),
+    }
+}
+
 fn split_lines(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut lines = Vec::new();
@@ -82,9 +92,9 @@ fn split_lines(text: &str) -> Vec<&str> {
 /// assert_eq!(shadow_compiler::text::escape_html_text("a<b>&"), "a&lt;b&gt;&amp;");
 /// ```
 #[must_use]
-pub fn escape_html_text(value: &str) -> String {
+pub fn escape_html_text(value: &str) -> Cow<'_, str> {
     if !value.bytes().any(|b| matches!(b, b'&' | b'<' | b'>')) {
-        return value.to_string();
+        return Cow::Borrowed(value);
     }
     let mut out = String::with_capacity(value.len() + 8);
     for c in value.chars() {
@@ -95,7 +105,7 @@ pub fn escape_html_text(value: &str) -> String {
             _ => out.push(c),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Escapes a value for a double-quoted HTML attribute (`&` and `"`).
@@ -106,9 +116,9 @@ pub fn escape_html_text(value: &str) -> String {
 /// assert_eq!(shadow_compiler::text::escape_html_attribute("a\"&"), "a&quot;&amp;");
 /// ```
 #[must_use]
-pub fn escape_html_attribute(value: &str) -> String {
+pub fn escape_html_attribute(value: &str) -> Cow<'_, str> {
     if !value.bytes().any(|b| matches!(b, b'&' | b'"')) {
-        return value.to_string();
+        return Cow::Borrowed(value);
     }
     let mut out = String::with_capacity(value.len() + 8);
     for c in value.chars() {
@@ -118,7 +128,7 @@ pub fn escape_html_attribute(value: &str) -> String {
             _ => out.push(c),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Property key for an object literal: a bare identifier when possible, else a JSON string.

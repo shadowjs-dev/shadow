@@ -229,4 +229,63 @@ describe("Activity: keep-alive", () => {
     expect(before.style.display).toBe("");
     expect(dom.log.effects).toEqual([0]);
   });
+
+  it("[ACT-12] a display that changed while the Activity was hidden is the one shown, and one that did not comes back", async () => {
+    const mod = await load<{
+      App: () => unknown;
+      api: { setMode: (mode: string) => void; setDisplay: (display: string) => void };
+    }>(`
+import { useSignal } from "@shadow-js/core";
+import { Activity } from "@shadow-js/web";
+export const api = {};
+export function App() {
+  const [mode, setMode] = useSignal("visible");
+  const [display, setDisplay] = useSignal("flex");
+  api.setMode = setMode;
+  api.setDisplay = setDisplay;
+  return <div><Activity mode={mode()}><p style:display={display()}>a</p><b style="display: grid">b</b></Activity></div>;
+}
+`);
+    const host = document.createElement("div");
+    document.body.append(host);
+    hosts.push(host);
+    render(() => mod.App(), host);
+    flushSync();
+    const text = host.querySelector("p") as HTMLElement;
+    const other = host.querySelector("b") as HTMLElement;
+    mod.api.setMode("hidden");
+    flushSync();
+    mod.api.setDisplay("block");
+    flushSync();
+    expect([text.style.display, other.style.display]).toEqual(["none", "none"]);
+    mod.api.setMode("visible");
+    flushSync();
+    expect([text.style.display, other.style.display]).toEqual(["block", "grid"]);
+  });
+
+  it("[ACT-13] scroll offsets are read before anything is hidden", async () => {
+    const mod = await fresh<Mod>();
+    const host = document.createElement("div");
+    document.body.append(host);
+    hosts.push(host);
+    render(() => mod.App({}), host);
+    flushSync();
+    const panel = panelOf(host);
+    const scroller = host.querySelector(".scroller") as HTMLElement;
+    // As in a browser: an element that is not displayed has no scroll offset.
+    let offset = 12;
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => (panel.style.display === "none" ? 0 : offset),
+      set: (value: number) => {
+        offset = value;
+      },
+    });
+    mod.api.setMode("hidden");
+    flushSync();
+    offset = 0;
+    mod.api.setMode("visible");
+    flushSync();
+    expect(scroller.scrollTop).toBe(12);
+  });
 });

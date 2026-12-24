@@ -197,11 +197,31 @@ struct Found<'a> {
     redeclared: FxHashSet<&'a str>,
 }
 
-/// Adds the names bound by a pattern that the set `names` holds.
+/// The names that the statements of a body declare at its top level.
+fn declared_in<'a>(tree: &Tree<'a>, body: NodeIx) -> FxHashSet<&'a str> {
+    let mut out = FxHashSet::default();
+    for statement in tree.children(body) {
+        match tree.node(statement).kind {
+            AstKind::VariableDeclaration(_) => {
+                for declarator in tree.children(statement) {
+                    collect_binding_names(tree, declarator + 1, None, &mut out);
+                }
+            }
+            AstKind::Function(function) => {
+                out.extend(function.id.as_ref().map(|id| id.name.as_str()));
+            }
+            AstKind::Class(class) => out.extend(class.id.as_ref().map(|id| id.name.as_str())),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Adds the names a pattern binds: those that are in `names`, or all of them when there is none.
 fn collect_binding_names<'a>(
     tree: &Tree<'a>,
     pattern: NodeIx,
-    names: &FxHashSet<&'a str>,
+    names: Option<&FxHashSet<&'a str>>,
     out: &mut FxHashSet<&'a str>,
 ) {
     let mut stack = vec![pattern];
@@ -209,9 +229,9 @@ fn collect_binding_names<'a>(
         match tree.ty(node) {
             Ty::Identifier => {
                 if let Some(name) = tree.name(node)
-                    && let Some(&known) = names.get(name)
+                    && names.is_none_or(|names| names.contains(name))
                 {
-                    out.insert(known);
+                    out.insert(name);
                 }
             }
             Ty::ObjectPattern => {
@@ -256,6 +276,52 @@ fn collect_binding_names<'a>(
     }
 }
 
+/// The expressions a binding pattern evaluates: its defaults and computed keys, each with the node it stands in. The names it
+/// binds are not among them.
+fn pattern_reads(tree: &Tree<'_>, pattern: NodeIx) -> Vec<(NodeIx, Option<NodeIx>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![pattern];
+    while let Some(node) = stack.pop() {
+        match tree.ty(node) {
+            Ty::ObjectPattern | Ty::ArrayPattern => stack.extend(tree.children(node)),
+            Ty::Property => {
+                if let AstKind::BindingProperty(property) = tree.node(node).kind
+                    && property.computed
+                    && let Some(key) = tree.children(node).next()
+                {
+                    out.push((key, Some(node)));
+                }
+                stack.extend(tree.last_child(node));
+            }
+            Ty::AssignmentPattern => {
+                stack.extend(tree.children(node).next());
+                if let Some(right) = tree.last_child(node) {
+                    out.push((right, Some(node)));
+                }
+            }
+            Ty::RestElement => stack.extend(tree.children(node).next()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The names of `names` that the value of an expression depends on. The expression may itself be one of them.
+fn names_read<'a>(tree: &Tree<'a>, root: NodeIx, names: &FxHashSet<&'a str>) -> FxHashSet<&'a str> {
+    if tree.ty(root) == Ty::Identifier {
+        return tree
+            .name(root)
+            .and_then(|name| names.get(name).copied())
+            .into_iter()
+            .collect();
+    }
+    references(tree, &[(root, None)], names)
+        .refs
+        .keys()
+        .copied()
+        .collect()
+}
+
 /// True when `node` (an Identifier) is read as a value in its parent.
 fn is_reference(tree: &Tree<'_>, node: NodeIx, parent: NodeIx) -> bool {
     let parent_node = tree.node(parent);
@@ -284,10 +350,27 @@ fn is_reference(tree: &Tree<'_>, node: NodeIx, parent: NodeIx) -> bool {
         | AstKind::LabeledStatement(_)
         | AstKind::BreakStatement(_)
         | AstKind::ContinueStatement(_)
-        | AstKind::MethodDefinition(_)
-        | AstKind::PropertyDefinition(_)
         | AstKind::ExportSpecifier(_)
         | AstKind::ImportSpecifier(_) => false,
+        AstKind::MethodDefinition(method) => method.computed,
+        AstKind::PropertyDefinition(field) => {
+            field.computed
+                || field
+                    .value
+                    .as_ref()
+                    .is_some_and(|value| ix_of_expression(value) == node)
+        }
+        AstKind::AccessorProperty(field) => {
+            field.computed
+                || field
+                    .value
+                    .as_ref()
+                    .is_some_and(|value| ix_of_expression(value) == node)
+        }
+        AstKind::Class(class) => class
+            .heritage
+            .as_ref()
+            .is_some_and(|heritage| ix_of_expression(&heritage.expression) == node),
         AstKind::ArrowFunctionExpression(arrow) => {
             !matches!(arrow.body, ArrowFunctionBody::FunctionBody(_))
                 && tree.last_child(parent) == Some(node)
@@ -305,17 +388,25 @@ struct Frame {
     depth: u32,
 }
 
-/// All simple identifier references to `names` inside `root`, skipping declarations and non-references.
-fn references<'a>(tree: &Tree<'a>, root: NodeIx, names: &FxHashSet<&'a str>) -> Found<'a> {
+/// All simple identifier references to `names` inside `roots`, skipping declarations and non-references. A root comes with the
+/// node it stands in, or with none when it is looked at alone.
+fn references<'a>(
+    tree: &Tree<'a>,
+    roots: &[(NodeIx, Option<NodeIx>)],
+    names: &FxHashSet<&'a str>,
+) -> Found<'a> {
     let mut refs: FxHashMap<&'a str, Vec<Reference>> = FxHashMap::default();
     let mut redeclared: FxHashSet<&'a str> = FxHashSet::default();
-    let mut stack = vec![Frame {
-        node: root,
-        parent: None,
-        closure: false,
-        jsx: false,
-        depth: 0,
-    }];
+    let mut stack: Vec<Frame> = roots
+        .iter()
+        .map(|&(node, parent)| Frame {
+            node,
+            parent,
+            closure: false,
+            jsx: false,
+            depth: u32::from(parent.is_some()),
+        })
+        .collect();
     while let Some(frame) = stack.pop() {
         let Frame {
             node,
@@ -330,10 +421,10 @@ fn references<'a>(tree: &Tree<'a>, root: NodeIx, names: &FxHashSet<&'a str>) -> 
         }
         let mut child_closure = closure;
         let mut child_jsx = jsx;
-        if node != root && ty.is_function() {
+        if parent.is_some() && ty.is_function() {
             child_closure = true;
             for param in params_of(tree, node) {
-                collect_binding_names(tree, param, names, &mut redeclared);
+                collect_binding_names(tree, param, Some(names), &mut redeclared);
             }
             if let AstKind::Function(function) = tree.node(node).kind
                 && let Some(id) = &function.id
@@ -345,18 +436,29 @@ fn references<'a>(tree: &Tree<'a>, root: NodeIx, names: &FxHashSet<&'a str>) -> 
         if matches!(ty, Ty::JSXExpressionContainer | Ty::JSXSpreadAttribute) {
             child_jsx = true;
         }
+        // The value of a class field is read when an instance is made.
+        if matches!(
+            tree.node(node).kind,
+            AstKind::PropertyDefinition(_) | AstKind::AccessorProperty(_)
+        ) {
+            child_closure = true;
+        }
         if ty == Ty::VariableDeclarator {
             // Declarations of the same name below the component's own top level shadow it.
             if closure || depth > 2 {
-                collect_binding_names(tree, node + 1, names, &mut redeclared);
+                collect_binding_names(tree, node + 1, Some(names), &mut redeclared);
             }
-            // The declared identifiers are not references; only the initializer is read.
+            // The declared identifiers are not references; the initializer and the defaults of a pattern are read.
+            let mut read = pattern_reads(tree, node + 1);
             if let AstKind::VariableDeclarator(declarator) = tree.node(node).kind
                 && let Some(init) = &declarator.init
             {
+                read.push((ix_of_expression(init), Some(node)));
+            }
+            for (node, parent) in read {
                 stack.push(Frame {
-                    node: ix_of_expression(init),
-                    parent: Some(node),
+                    node,
+                    parent,
                     closure: child_closure,
                     jsx: child_jsx,
                     depth: depth + 1,
@@ -364,7 +466,9 @@ fn references<'a>(tree: &Tree<'a>, root: NodeIx, names: &FxHashSet<&'a str>) -> 
             }
             continue;
         }
-        if matches!(ty, Ty::FunctionDeclaration | Ty::ClassDeclaration) && depth >= 1 {
+        if (matches!(ty, Ty::FunctionDeclaration | Ty::ClassDeclaration) && depth >= 1)
+            || ty == Ty::ClassExpression
+        {
             let id = match tree.node(node).kind {
                 AstKind::Function(function) => function.id.as_ref().map(|id| id.name.as_str()),
                 AstKind::Class(class) => class.id.as_ref().map(|id| id.name.as_str()),
@@ -380,7 +484,7 @@ fn references<'a>(tree: &Tree<'a>, root: NodeIx, names: &FxHashSet<&'a str>) -> 
             && let AstKind::CatchClause(clause) = tree.node(node).kind
             && clause.param.is_some()
         {
-            collect_binding_names(tree, node + 1, names, &mut redeclared);
+            collect_binding_names(tree, node + 1, Some(names), &mut redeclared);
         }
         if matches!(ty, Ty::Identifier | Ty::JSXIdentifier)
             && let Some(parent) = parent
@@ -460,50 +564,105 @@ fn returned_expressions(tree: &Tree<'_>, body: NodeIx) -> Vec<NodeIx> {
     out
 }
 
-/// A component that returns `cond() ? <A /> : <B />` (or `x && <A />`) is made live: the returned
-/// expression becomes an accessor, so the branch follows the condition.
-fn live_return_edits(
-    tree: &Tree<'_>,
-    body: NodeIx,
-    source: &str,
-    derived_names: &FxHashSet<&str>,
-) -> Vec<Edit> {
-    let mut edits = Vec::new();
+struct Branching {
+    expression: NodeIx,
+    condition: NodeIx,
+}
+
+/// The returned `cond ? <A /> : <B />` and `x && <A />` expressions: those with JSX in a branch.
+fn branching_returns(tree: &Tree<'_>, body: NodeIx) -> Vec<Branching> {
+    let mut out = Vec::new();
     for expression in returned_expressions(tree, body) {
-        let (condition, branches): (NodeIx, Vec<NodeIx>) = match tree.node(expression).kind {
+        let (condition, branches) = match tree.node(expression).kind {
             AstKind::ConditionalExpression(it) => (
                 ix_of_expression(&it.test),
-                vec![
+                [
                     ix_of_expression(&it.consequent),
                     ix_of_expression(&it.alternate),
                 ],
             ),
             AstKind::LogicalExpression(it) => (
                 ix_of_expression(&it.left),
-                vec![ix_of_expression(&it.right)],
+                [ix_of_expression(&it.right), ix_of_expression(&it.right)],
             ),
             _ => continue,
         };
-        if !branches
+        if branches
             .iter()
             .any(|&branch| contains_jsx_deep(tree, branch))
         {
-            continue;
+            out.push(Branching {
+                expression,
+                condition,
+            });
         }
-        let reactive = is_dynamic(tree, condition, source)
+    }
+    out
+}
+
+/// A component that returns `cond() ? <A /> : <B />` (or `x && <A />`) is made live: the returned
+/// expression becomes a derived value, so the branch follows the condition and is made where the component is: a plain
+/// function would be called by whoever inserts it, outside the context providers above the component.
+fn live_return_edits<'a>(
+    tree: &Tree<'a>,
+    returns: &[Branching],
+    source: &str,
+    derived_names: &FxHashSet<&'a str>,
+    derived: &str,
+) -> Vec<Edit> {
+    let mut edits = Vec::new();
+    for branching in returns {
+        let reactive = is_dynamic(tree, branching.condition, source)
             || (!derived_names.is_empty()
-                && !references(tree, condition, derived_names).refs.is_empty());
+                && !names_read(tree, branching.condition, derived_names).is_empty());
         if !reactive {
             continue;
         }
         let (start, end) = (
-            tree.start(expression) as usize,
-            tree.end(expression) as usize,
+            tree.start(branching.expression) as usize,
+            tree.end(branching.expression) as usize,
         );
-        edits.push(Edit::text(start, start, "() => ("));
-        edits.push(Edit::text(end, end, ")"));
+        edits.push(Edit::text(start, start, format!("{derived}(() => (")));
+        edits.push(Edit::text(end, end, "))"));
     }
     edits
+}
+
+/// Adds everything that `next` leads to from the names in `reached`.
+fn close<'a>(reached: &mut FxHashSet<&'a str>, next: &FxHashMap<&'a str, FxHashSet<&'a str>>) {
+    let mut waiting: Vec<&'a str> = reached.iter().copied().collect();
+    while let Some(name) = waiting.pop() {
+        for &other in next.get(name).into_iter().flatten() {
+            if reached.insert(other) {
+                waiting.push(other);
+            }
+        }
+    }
+}
+
+/// `base`, or `base` with a number when the text already has it: a name the pass can declare.
+fn free_name(source: &str, base: &str) -> String {
+    let mut name = base.to_string();
+    let mut n = 1;
+    while source.contains(&name) {
+        name = format!("{base}{n}");
+        n += 1;
+    }
+    name
+}
+
+/// The edits of `sorted` (by start) that lie between `start` and `end`.
+fn edits_within<'e>(
+    sorted: &[&'e Edit],
+    start: usize,
+    end: usize,
+) -> impl Iterator<Item = &'e Edit> {
+    let from = sorted.partition_point(|edit| edit.start < start);
+    sorted[from..]
+        .iter()
+        .copied()
+        .take_while(move |edit| edit.start <= end)
+        .filter(move |edit| edit.end <= end)
 }
 
 struct PatternEntry<'a> {
@@ -561,6 +720,27 @@ fn pattern_entries<'a>(tree: &Tree<'a>, pattern: NodeIx) -> Result<Option<Vec<Pa
     Ok(Some(out))
 }
 
+/// What the pass found in one component: enough to write its edits once every reference is known.
+struct Plan<'a> {
+    function: NodeIx,
+    body: NodeIx,
+    param: Option<NodeIx>,
+    candidates: Vec<Candidate<'a>>,
+    /// The candidates that stay, in declaration order. Empty when no constant becomes a derived value.
+    by_name: Vec<usize>,
+    wrapped: FxHashSet<&'a str>,
+    /// The destructured parameter that becomes `_$props`: its node and the replacement text.
+    param_pattern: Option<(NodeIx, Rope)>,
+    return_edits: Vec<Edit>,
+}
+
+/// The names the pass declares in the module it writes.
+struct Names {
+    props: String,
+    derived: String,
+    value: String,
+}
+
 /// Rewrites derived constants inside components. `import_from` is the module that exports `derived`.
 /// Returns the rewritten text with where each part of it comes from, or `None` when nothing changed.
 ///
@@ -574,8 +754,15 @@ pub fn derive_locals<'a>(
 ) -> Result<Option<Rope>> {
     let mut structural: Vec<Edit> = Vec::new();
     let mut reference_edits: Vec<Edit> = Vec::new();
+    // The declaration rewrites, outer components first. They wait until every reference is known: what an inner component
+    // declares can read a constant of an outer one, and what an outer one declares can hold an inner component.
+    let mut pending: Vec<Plan<'a>> = Vec::new();
     let mut used = false;
-    let mut changed_returns = false;
+    let names = Names {
+        props: free_name(source, "_$props"),
+        derived: free_name(source, "_$derived"),
+        value: free_name(source, "_$v"),
+    };
 
     for component in components(tree) {
         let function = component.node;
@@ -591,7 +778,6 @@ pub fn derive_locals<'a>(
         // 1. Candidate declarations.
         let mut candidates: Vec<Candidate<'a>> = Vec::new();
         let mut props_name: Option<String> = None;
-        // The destructured parameter that becomes `_$props`: its node and the replacement text.
         let mut param_pattern: Option<(NodeIx, Rope)> = None;
         if let Some(param) = param {
             if tree.ty(param) == Ty::Identifier {
@@ -600,11 +786,11 @@ pub fn derive_locals<'a>(
             if tree.ty(param) == Ty::ObjectPattern
                 && let Some(entries) = pattern_entries(tree, param)?
             {
-                props_name = Some("_$props".to_string());
+                props_name = Some(names.props.clone());
                 let annotation = tree
                     .last_child(param)
                     .filter(|&child| tree.ty(child) == Ty::TSTypeAnnotation);
-                let mut text = Rope::new(tree.start(param) as usize).write("_$props");
+                let mut text = Rope::new(tree.start(param) as usize).write(&names.props);
                 if let Some(annotation) = annotation {
                     text = text.copy(
                         source,
@@ -618,7 +804,7 @@ pub fn derive_locals<'a>(
                         declarator: param,
                         init: None,
                         from_props: Some(FromProps {
-                            props_name: "_$props".to_string(),
+                            props_name: names.props.clone(),
                             key: entry.key,
                             fallback: entry.fallback,
                         }),
@@ -629,6 +815,9 @@ pub fn derive_locals<'a>(
                 param_pattern = Some((param, text));
             }
         }
+
+        let param_names: FxHashSet<&'a str> =
+            candidates.iter().map(|candidate| candidate.name).collect();
 
         let statements: Vec<NodeIx> = if tree.ty(body) == Ty::BlockStatement {
             tree.children(body).collect()
@@ -703,18 +892,43 @@ pub fn derive_locals<'a>(
                 }
             }
         }
+        let returns = branching_returns(tree, body);
         if candidates.is_empty() {
-            let edits = live_return_edits(tree, body, source, &FxHashSet::default());
+            let edits = live_return_edits(
+                tree,
+                &returns,
+                source,
+                &FxHashSet::default(),
+                &names.derived,
+            );
             if !edits.is_empty() {
-                changed_returns = true;
+                used = true;
+                pending.push(Plan {
+                    function,
+                    body,
+                    param,
+                    candidates,
+                    by_name: Vec::new(),
+                    wrapped: FxHashSet::default(),
+                    param_pattern: None,
+                    return_edits: edits,
+                });
             }
-            structural.extend(edits);
             continue;
         }
 
         // 2. Which ones are read later (in JSX or in closures)? Fixpoint over dependent constants.
-        let names: FxHashSet<&'a str> = candidates.iter().map(|candidate| candidate.name).collect();
-        let found = references(tree, body, &names);
+        let declared: FxHashSet<&'a str> =
+            candidates.iter().map(|candidate| candidate.name).collect();
+        let mut found = references(tree, &[(body, None)], &declared);
+        if let Some((pattern, _)) = &param_pattern {
+            // A default of the parameter sees the names of the parameter, not those of the body.
+            let defaults = references(tree, &pattern_reads(tree, *pattern), &param_names);
+            for (name, refs) in defaults.refs {
+                found.refs.entry(name).or_default().extend(refs);
+            }
+            found.redeclared.extend(defaults.redeclared);
+        }
         // The candidates that stay, in declaration order.
         let mut by_name: Vec<usize> = Vec::new();
         let mut seen: FxHashSet<&str> = FxHashSet::default();
@@ -732,7 +946,7 @@ pub fn derive_locals<'a>(
             .map(|&index| candidates[index].name)
             .collect();
         // Reactive: reads signals/props directly, or reads another reactive constant (to a fixpoint).
-        let mut reactive: FxHashSet<&str> = FxHashSet::default();
+        let mut reactive: FxHashSet<&'a str> = FxHashSet::default();
         for &index in &by_name {
             let candidate = &candidates[index];
             if candidate.from_props.is_some() {
@@ -743,33 +957,34 @@ pub fn derive_locals<'a>(
                 reactive.insert(candidate.name);
             }
         }
-        let mut reads_of: Vec<(&str, FxHashSet<&str>)> = Vec::new();
+        let kept_param_names: FxHashSet<&'a str> =
+            param_names.intersection(&kept).copied().collect();
+        let mut reads_of: FxHashMap<&'a str, FxHashSet<&'a str>> = FxHashMap::default();
+        let mut readers_of: FxHashMap<&'a str, FxHashSet<&'a str>> = FxHashMap::default();
         for &index in &by_name {
             let candidate = &candidates[index];
-            let Some(init) = candidate.init else {
+            let fallback = candidate
+                .from_props
+                .as_ref()
+                .and_then(|props| props.fallback);
+            let Some(expression) = candidate.init.or(fallback) else {
                 continue;
             };
-            let reads: FxHashSet<&str> =
-                references(tree, init, &kept).refs.keys().copied().collect();
-            reads_of.push((candidate.name, reads));
-        }
-        loop {
-            let mut grew = false;
-            for (name, reads) in &reads_of {
-                if reactive.contains(name) {
-                    continue;
-                }
-                if reads.iter().any(|read| reactive.contains(read)) {
-                    reactive.insert(name);
-                    grew = true;
-                }
+            let visible = if Some(candidate.declarator) == param {
+                &kept_param_names
+            } else {
+                &kept
+            };
+            let reads = names_read(tree, expression, visible);
+            for &read in &reads {
+                readers_of.entry(read).or_default().insert(candidate.name);
             }
-            if !grew {
-                break;
-            }
+            reads_of.insert(candidate.name, reads);
         }
-        // Used: read later in JSX or a closure, or read by the initializer of a used constant.
-        let mut used_names: FxHashSet<&str> = FxHashSet::default();
+        close(&mut reactive, &readers_of);
+        // Used: read later in JSX, in a closure or in a returned branch (which becomes a closure), or read by the initializer or
+        // the default of a used constant.
+        let mut used_names: FxHashSet<&'a str> = FxHashSet::default();
         for &index in &by_name {
             let candidate = &candidates[index];
             let refs_of = found.refs.get(candidate.name);
@@ -779,40 +994,37 @@ pub fn derive_locals<'a>(
                 used_names.insert(candidate.name);
             }
         }
-        loop {
-            let mut grew = false;
-            let snapshot: Vec<&str> = used_names.iter().copied().collect();
-            for name in snapshot {
-                if let Some((_, reads)) = reads_of.iter().find(|(n, _)| *n == name) {
-                    for read in reads {
-                        if used_names.insert(read) {
-                            grew = true;
-                        }
-                    }
-                }
-            }
-            if !grew {
-                break;
-            }
+        for branching in &returns {
+            used_names.extend(names_read(tree, branching.expression, &kept));
         }
+        close(&mut used_names, &reads_of);
         for &index in &by_name {
             let candidate = &mut candidates[index];
             candidate.used = used_names.contains(candidate.name);
             candidate.wrapped = candidate.from_props.is_some()
                 || (reactive.contains(candidate.name) && candidate.used);
         }
-        let wrapped: FxHashSet<&str> = by_name
+        let wrapped: FxHashSet<&'a str> = by_name
             .iter()
             .map(|&i| &candidates[i])
             .filter(|c| c.wrapped)
             .map(|c| c.name)
             .collect();
-        let return_edits = live_return_edits(tree, body, source, &wrapped);
+        let return_edits = live_return_edits(tree, &returns, source, &wrapped, &names.derived);
         if !return_edits.is_empty() {
-            changed_returns = true;
+            used = true;
         }
-        structural.extend(return_edits);
         if wrapped.is_empty() {
+            pending.push(Plan {
+                function,
+                body,
+                param,
+                candidates,
+                by_name: Vec::new(),
+                wrapped,
+                param_pattern: None,
+                return_edits,
+            });
             continue;
         }
         used = true;
@@ -843,169 +1055,26 @@ pub fn derive_locals<'a>(
             }
         }
 
-        // 4. Declaration rewrites.
-        // Group candidates by declarator and sort reference edits by start so step 4 is O((N + M) log M).
-        let mut by_declarator: FxHashMap<NodeIx, Vec<usize>> = FxHashMap::default();
-        for &index in &by_name {
-            by_declarator
-                .entry(candidates[index].declarator)
-                .or_default()
-                .push(index);
-        }
-        let mut sorted_refs: Vec<&Edit> = reference_edits.iter().collect();
-        sorted_refs.sort_by_key(|edit| edit.start);
-        let render = |sorted_refs: &[&Edit], start: usize, end: usize| -> Rope {
-            let lo = sorted_refs.partition_point(|edit| edit.start < start);
-            let mut inside = Vec::new();
-            for &edit in &sorted_refs[lo..] {
-                if edit.start > end {
-                    break;
-                }
-                if edit.end <= end {
-                    inside.push(edit);
-                }
-            }
-            splice(source, start, end, inside)
-        };
-        let emit_derived = |candidate: &Candidate<'a>, sorted_refs: &[&Edit]| -> Option<Rope> {
-            let out = Rope::new(tree.start(candidate.declarator) as usize);
-            if !wrapped.contains(candidate.name) {
-                let props = candidate.from_props.as_ref()?;
-                // A shadowed name keeps plain destructuring semantics (read once).
-                let access = format!("{}[{}]", props.props_name, json_string(&props.key));
-                return Some(match props.fallback {
-                    None => out.write(&format!("{} = {access}", candidate.name)),
-                    Some(fallback) => {
-                        let text = render(
-                            sorted_refs,
-                            tree.start(fallback) as usize,
-                            tree.end(fallback) as usize,
-                        );
-                        out.write(&format!("{} = {access} === undefined ? (", candidate.name))
-                            .append(&text)
-                            .write(&format!(") : {access}"))
-                    }
-                });
-            }
-            if let Some(props) = &candidate.from_props {
-                let access = format!("{}[{}]", props.props_name, json_string(&props.key));
-                return Some(match props.fallback {
-                    None => out.write(&format!("{} = _$derived(() => {access})", candidate.name)),
-                    Some(fallback) => {
-                        let default = render(
-                            sorted_refs,
-                            tree.start(fallback) as usize,
-                            tree.end(fallback) as usize,
-                        );
-                        out.write(&format!(
-                            "{} = _$derived(() => {{ const _$v = {access}; return _$v === undefined ? (",
-                            candidate.name
-                        ))
-                        .append(&default)
-                        .write(") : _$v; })")
-                    }
-                });
-            }
-            let init = candidate.init?;
-            let text = render(
-                sorted_refs,
-                tree.start(init) as usize,
-                tree.end(init) as usize,
-            );
-            Some(
-                out.write(&format!("{} = _$derived(() => (", candidate.name))
-                    .append(&text)
-                    .write("))"),
-            )
-        };
-        let mut handled: FxHashSet<NodeIx> = FxHashSet::default();
-        for &index in &by_name {
-            let candidate = &candidates[index];
-            if Some(candidate.declarator) == param {
-                continue;
-            }
-            if handled.contains(&candidate.declarator) {
-                continue;
-            }
-            let sibling_indices = by_declarator
-                .get(&candidate.declarator)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let parts: Vec<Option<Rope>> = sibling_indices
-                .iter()
-                .map(|&i| emit_derived(&candidates[i], &sorted_refs))
-                .collect();
-            if parts.iter().all(Option::is_none) {
-                continue;
-            }
-            if candidate.from_props.is_some() {
-                let declarations: Vec<Rope> = parts.into_iter().flatten().collect();
-                let start = tree.start(candidate.declarator) as usize;
-                structural.push(Edit::rope(
-                    start,
-                    tree.end(candidate.declarator) as usize,
-                    Rope::join(&declarations, ", ", start),
-                ));
-            } else if let (Some(Some(part)), Some(_init)) = (parts.first(), candidate.init) {
-                structural.push(Edit::rope(
-                    tree.start(candidate.declarator) as usize,
-                    tree.end(candidate.declarator) as usize,
-                    part.clone(),
-                ));
-            }
-            handled.insert(candidate.declarator);
-        }
+        pending.push(Plan {
+            function,
+            body,
+            param,
+            candidates,
+            by_name,
+            wrapped,
+            param_pattern,
+            return_edits,
+        });
+    }
 
-        // 5. Destructured parameter: becomes `_$props`, declarations are inserted at the body start.
-        if let Some((pattern, text)) = param_pattern {
-            let declarations: Vec<Rope> = by_declarator
-                .get(&pattern)
-                .map(Vec::as_slice)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|&i| emit_derived(&candidates[i], &sorted_refs))
-                .collect();
-            structural.push(Edit::rope(
-                tree.start(pattern) as usize,
-                tree.end(pattern) as usize,
-                text,
-            ));
-            if !declarations.is_empty() {
-                let body_start = tree.start(body) as usize;
-                let declaration = Rope::new(body_start)
-                    .write("const ")
-                    .append(&Rope::join(&declarations, ", ", body_start))
-                    .write(";");
-                if tree.ty(body) == Ty::BlockStatement {
-                    structural.push(Edit::rope(
-                        body_start + 1,
-                        body_start + 1,
-                        Rope::new(body_start + 1)
-                            .write("\n")
-                            .append(&declaration)
-                            .write("\n"),
-                    ));
-                } else {
-                    structural.push(Edit::rope(
-                        body_start,
-                        body_start,
-                        Rope::new(body_start)
-                            .write("{\n")
-                            .append(&declaration)
-                            .write("\nreturn "),
-                    ));
-                    let body_end = tree.end(body) as usize;
-                    structural.push(Edit::text(body_end, body_end, ";\n}"));
-                }
-            }
-        }
+    let mut sorted_refs: Vec<&Edit> = reference_edits.iter().collect();
+    sorted_refs.sort_by_key(|edit| edit.start);
+    for plan in pending.into_iter().rev() {
+        write_plan(source, tree, plan, &names, &sorted_refs, &mut structural);
     }
 
     if !used {
-        if !changed_returns {
-            return Ok(None);
-        }
-        return Ok(Some(splice(source, 0, source.len(), &structural)));
+        return Ok(None);
     }
 
     // Reference edits that sit inside a structural edit were already rendered into it.
@@ -1036,7 +1105,8 @@ pub fn derive_locals<'a>(
         })
         .collect();
     let import_line = format!(
-        "import {{ derived as _$derived }} from {};\n",
+        "import {{ derived as {} }} from {};\n",
+        names.derived,
         json_string(import_from)
     );
     let insert_at = leading_end(source, program);
@@ -1059,6 +1129,195 @@ pub fn derive_locals<'a>(
             .chain(structural.iter())
             .chain(outside),
     )))
+}
+
+/// Writes the edits of one component. The components inside it are written already: their edits are the last of `structural`.
+fn write_plan<'a>(
+    source: &str,
+    tree: &Tree<'a>,
+    plan: Plan<'a>,
+    names: &Names,
+    sorted_refs: &[&Edit],
+    structural: &mut Vec<Edit>,
+) {
+    let Plan {
+        function,
+        body,
+        param,
+        candidates,
+        by_name,
+        wrapped,
+        param_pattern,
+        return_edits,
+    } = plan;
+    let Names { derived, value, .. } = names;
+    let (from, to) = (tree.start(function) as usize, tree.end(function) as usize);
+    let outside = structural
+        .iter()
+        .rposition(|edit| edit.start < from || edit.end > to)
+        .map_or(0, |index| index + 1);
+    let mut inner: Vec<&Edit> = structural[outside..].iter().collect();
+    inner.sort_by_key(|edit| edit.start);
+    let mut own: Vec<Edit> = Vec::new();
+    let mut body_wrap: Vec<Edit> = Vec::new();
+
+    // Group candidates by declarator and sort reference edits by start so step 4 is O((N + M) log M).
+    let mut by_declarator: FxHashMap<NodeIx, Vec<usize>> = FxHashMap::default();
+    for &index in &by_name {
+        by_declarator
+            .entry(candidates[index].declarator)
+            .or_default()
+            .push(index);
+    }
+    let render = |start: usize, end: usize| -> Rope {
+        splice(
+            source,
+            start,
+            end,
+            edits_within(&inner, start, end).chain(edits_within(sorted_refs, start, end)),
+        )
+    };
+    let emit_derived = |candidate: &Candidate<'a>| -> Option<Rope> {
+        let out = Rope::new(tree.start(candidate.declarator) as usize);
+        if !wrapped.contains(candidate.name) {
+            let props = candidate.from_props.as_ref()?;
+            // A shadowed name keeps plain destructuring semantics (read once).
+            let access = format!("{}[{}]", props.props_name, json_string(&props.key));
+            return Some(match props.fallback {
+                None => out.write(&format!("{} = {access}", candidate.name)),
+                Some(fallback) => {
+                    let text = render(tree.start(fallback) as usize, tree.end(fallback) as usize);
+                    out.write(&format!("{} = {access} === undefined ? (", candidate.name))
+                        .append(&text)
+                        .write(&format!(") : {access}"))
+                }
+            });
+        }
+        if let Some(props) = &candidate.from_props {
+            let access = format!("{}[{}]", props.props_name, json_string(&props.key));
+            return Some(match props.fallback {
+                None => out.write(&format!("{} = {derived}(() => {access})", candidate.name)),
+                Some(fallback) => {
+                    let default =
+                        render(tree.start(fallback) as usize, tree.end(fallback) as usize);
+                    out.write(&format!(
+                        "{} = {derived}(() => {{ const {value} = {access}; return {value} === undefined ? (",
+                        candidate.name
+                    ))
+                    .append(&default)
+                    .write(&format!(") : {value}; }})"))
+                }
+            });
+        }
+        let init = candidate.init?;
+        let text = render(tree.start(init) as usize, tree.end(init) as usize);
+        Some(
+            out.write(&format!("{} = {derived}(() => (", candidate.name))
+                .append(&text)
+                .write("))"),
+        )
+    };
+    let mut handled: FxHashSet<NodeIx> = FxHashSet::default();
+    for &index in &by_name {
+        let candidate = &candidates[index];
+        if Some(candidate.declarator) == param {
+            continue;
+        }
+        if handled.contains(&candidate.declarator) {
+            continue;
+        }
+        let sibling_indices = by_declarator
+            .get(&candidate.declarator)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let parts: Vec<Option<Rope>> = sibling_indices
+            .iter()
+            .map(|&i| emit_derived(&candidates[i]))
+            .collect();
+        if parts.iter().all(Option::is_none) {
+            continue;
+        }
+        if candidate.from_props.is_some() {
+            let declarations: Vec<Rope> = parts.into_iter().flatten().collect();
+            let start = tree.start(candidate.declarator) as usize;
+            own.push(Edit::rope(
+                start,
+                tree.end(candidate.declarator) as usize,
+                Rope::join(&declarations, ", ", start),
+            ));
+        } else if let (Some(Some(part)), Some(_init)) = (parts.first(), candidate.init) {
+            own.push(Edit::rope(
+                tree.start(candidate.declarator) as usize,
+                tree.end(candidate.declarator) as usize,
+                part.clone(),
+            ));
+        }
+        handled.insert(candidate.declarator);
+    }
+
+    // 5. Destructured parameter: becomes `_$props`, declarations are inserted at the body start.
+    if let Some((pattern, text)) = param_pattern {
+        let declarations: Vec<Rope> = by_declarator
+            .get(&pattern)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|&i| emit_derived(&candidates[i]))
+            .collect();
+        own.push(Edit::rope(
+            tree.start(pattern) as usize,
+            tree.end(pattern) as usize,
+            text,
+        ));
+        if !declarations.is_empty() {
+            let body_start = tree.start(body) as usize;
+            let declaration = Rope::new(body_start)
+                .write("const ")
+                .append(&Rope::join(&declarations, ", ", body_start))
+                .write(";");
+            if tree.ty(body) == Ty::BlockStatement {
+                // A default can read a name of the module that the body declares again: the body then gets its
+                // own scope.
+                let apart = !references(
+                    tree,
+                    &pattern_reads(tree, pattern),
+                    &declared_in(tree, body),
+                )
+                .refs
+                .is_empty();
+                own.push(Edit::rope(
+                    body_start + 1,
+                    body_start + 1,
+                    Rope::new(body_start + 1)
+                        .write("\n")
+                        .append(&declaration)
+                        .write(if apart { "\n{" } else { "\n" }),
+                ));
+                if apart {
+                    let close = tree.end(body) as usize - 1;
+                    own.push(Edit::text(close, close, "}\n"));
+                }
+            } else {
+                // Outside the edits of the returned expression, which can start and end where the body does.
+                body_wrap.push(Edit::rope(
+                    body_start,
+                    body_start,
+                    Rope::new(body_start)
+                        .write("{\n")
+                        .append(&declaration)
+                        .write("\nreturn "),
+                ));
+                let body_end = tree.end(body) as usize;
+                body_wrap.push(Edit::text(body_end, body_end, ";\n}"));
+            }
+        }
+    }
+
+    let mut body_wrap = body_wrap.into_iter();
+    structural.extend(body_wrap.next());
+    structural.extend(return_edits);
+    structural.extend(own);
+    structural.extend(body_wrap);
 }
 
 /// The wrapped names in the order of the candidates (the order the reference iterates a set built

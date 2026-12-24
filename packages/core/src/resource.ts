@@ -321,13 +321,13 @@ export function useResource<S, T>(
       setState(hasValue ? "refreshing" : "pending");
       setFailure(undefined);
     });
+    // A reload is this resource's own: a server render shows the value it has, so it neither waits for the new one
+    // nor sends it to the browser.
+    const shared = refetching ? null : cache;
     let output: T | Promise<T>;
     try {
       // A fetch an earlier pass of the same render still runs is joined, not repeated (a refetch never joins).
-      const joined =
-        refetching || cache === null || cacheKey === undefined
-          ? undefined
-          : cache.pending?.(cacheKey);
+      const joined = shared?.pending?.(cacheKey as string);
       output =
         joined !== undefined
           ? (joined as Promise<T>)
@@ -342,10 +342,9 @@ export function useResource<S, T>(
       return Promise.resolve(undefined);
     }
     if (isPromiseLike<T>(output)) {
-      if (cache !== null && cacheKey !== undefined)
-        cache.track(cacheKey, Promise.resolve(output), {
-          deferStream: options.deferStream,
-        });
+      shared?.track(cacheKey as string, Promise.resolve(output), {
+        deferStream: options.deferStream,
+      });
       return Promise.resolve(output).then(
         (result) =>
           settle(id, () => {

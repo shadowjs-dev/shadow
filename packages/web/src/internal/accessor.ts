@@ -25,10 +25,15 @@ export function unwrap(
   return value;
 }
 
+/** True for a value that is shown as it is: neither an accessor nor a list. @internal */
+export function isLeaf(value: unknown): boolean {
+  return typeof value !== "function" && !Array.isArray(value);
+}
+
 /**
  * The leaves of a value made of nested arrays, in order, found without recursion (the nesting depth is
  * the user's): every item goes through {@link unwrap}, an array is entered, anything else is a leaf.
- * `insert` and the class writer share it.
+ * `insert` and the class writer share it. A flat array is returned as it is, so do not change the result.
  * @param root The value; an array is entered, any other value is a leaf.
  * @param cycle The message of the `TypeError` thrown when an array contains itself.
  * @param call Passed to {@link unwrap}.
@@ -38,7 +43,10 @@ export function leaves(
   root: unknown,
   cycle: string,
   call?: (fn: () => unknown) => unknown,
-): unknown[] {
+): readonly unknown[] {
+  // One value, or a flat list: what most regions hold, and it needs no walk.
+  if (isLeaf(root)) return [root];
+  if (Array.isArray(root) && root.every(isLeaf)) return root;
   const found: unknown[] = [];
   const frames: unknown[][] = [[root]];
   const cursors: number[] = [0];

@@ -20,7 +20,7 @@ use crate::entities::decode_html_strict;
 use crate::error::{Result, fail_span, unsupported};
 use crate::ir::{Attr, ChildIR, ComponentIR, ElementIR, ExprIR, Namespace, RootIR, StaticValue};
 use crate::jsutil::{first_is_upper_like, js_trim, json_string, number_to_string};
-use crate::names::{attribute_name, is_ignored_attribute};
+use crate::names::{attribute_name, is_ignored_attribute, lowercase};
 use crate::nesting::{ancestor_problem, nesting_problem, self_nesting_problem};
 use crate::text::clean_jsx_text;
 use crate::tree::{NodeIx, Tree};
@@ -221,9 +221,10 @@ fn is_script_url(value: &str) -> bool {
         })
         .collect();
     let normalized = js_trim(&kept).to_lowercase();
-    ["javascript:", "data:text/html", "vbscript:"]
-        .iter()
-        .any(|prefix| normalized.starts_with(prefix))
+    let data = normalized
+        .strip_prefix("data:")
+        .is_some_and(|rest| js_trim(rest).starts_with("text/html"));
+    data || normalized.starts_with("javascript:") || normalized.starts_with("vbscript:")
 }
 
 /// True for characters the HTML parser rewrites or drops (CR, NUL, other controls), plus the
@@ -243,8 +244,8 @@ fn is_unsafe_template_char(c: char) -> bool {
 
 /// True for an attribute that holds a URL, under its HTML name or its React name (`xlinkHref`).
 fn is_url_attribute(name: &str) -> bool {
-    URL_ATTRIBUTES.contains(&name.to_lowercase().as_str())
-        || URL_ATTRIBUTES.contains(&attribute_name(name, true).as_str())
+    URL_ATTRIBUTES.contains(&lowercase(name).as_ref())
+        || URL_ATTRIBUTES.contains(&attribute_name(name, true).as_ref())
 }
 
 /// The names of the plain attributes of an element (`value`, `checked`, ...), as written.
@@ -261,9 +262,9 @@ fn explicit_names<'e>(attributes: &'e [JSXAttributeItem<'_>]) -> Vec<&'e str> {
         .collect()
 }
 
-struct TagInfo {
+struct TagInfo<'a> {
     component: bool,
-    name: String,
+    name: Cow<'a, str>,
     custom: bool,
 }
 
@@ -302,12 +303,12 @@ impl<'t, 'a> Ctx<'t, 'a> {
         }
     }
 
-    fn tag_info(&self, name: &JSXElementName<'a>) -> Result<TagInfo> {
-        let simple = |value: &str, start: u32, end: u32| {
+    fn tag_info(&self, name: &JSXElementName<'a>) -> Result<TagInfo<'a>> {
+        let simple = |value: &'a str, start: u32, end: u32| {
             if value == "this" {
                 return Ok(TagInfo {
                     component: true,
-                    name: value.to_string(),
+                    name: Cow::Borrowed(value),
                     custom: false,
                 });
             }
@@ -325,7 +326,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
             }
             Ok(TagInfo {
                 component,
-                name: value.to_string(),
+                name: Cow::Borrowed(value),
                 custom: !component && value.contains('-'),
             })
         };
@@ -337,11 +338,11 @@ impl<'t, 'a> Ctx<'t, 'a> {
             JSXElementName::ThisExpression(it) => simple("this", it.span.start, it.span.end),
             JSXElementName::MemberExpression(member) => Ok(TagInfo {
                 component: true,
-                name: format!(
+                name: Cow::Owned(format!(
                     "{}.{}",
                     self.tag_name_of_object(&member.object),
                     member.property.name.as_str()
-                ),
+                )),
                 custom: false,
             }),
             JSXElementName::NamespacedName(it) => fail_span(
@@ -353,12 +354,14 @@ impl<'t, 'a> Ctx<'t, 'a> {
         }
     }
 
-    fn attr_name(name: &JSXAttributeName<'a>) -> String {
+    fn attr_name(name: &JSXAttributeName<'a>) -> Cow<'a, str> {
         match name {
-            JSXAttributeName::Identifier(it) => it.name.as_str().to_string(),
-            JSXAttributeName::NamespacedName(it) => {
-                format!("{}:{}", it.namespace.name.as_str(), it.name.name.as_str())
-            }
+            JSXAttributeName::Identifier(it) => Cow::Borrowed(it.name.as_str()),
+            JSXAttributeName::NamespacedName(it) => Cow::Owned(format!(
+                "{}:{}",
+                it.namespace.name.as_str(),
+                it.name.name.as_str()
+            )),
         }
     }
 
@@ -366,15 +369,15 @@ impl<'t, 'a> Ctx<'t, 'a> {
     /// adjusted to what the browser does with its markup.
     fn static_attribute(
         tag: Option<&str>,
-        name: &str,
+        name: &Cow<'a, str>,
         value: StaticValue,
         attribute: &JSXAttribute<'a>,
         attribute_ix: NodeIx,
         js: Option<String>,
     ) -> Attr<'a> {
         let start = attribute.span.start;
-        let property = |property_name: &str, text: String| Attr::Expr {
-            name: property_name.to_string(),
+        let property = |name: Cow<'a, str>, text: String| Attr::Expr {
+            name,
             expr: ExprIR {
                 text: Cow::Owned(text),
                 node: attribute_ix,
@@ -382,28 +385,28 @@ impl<'t, 'a> Ctx<'t, 'a> {
             },
             start,
         };
-        let plain = |name: &str, value: StaticValue, js: Option<String>| Attr::Static {
-            name: name.to_string(),
+        let plain = |name: Cow<'a, str>, value: StaticValue, js: Option<String>| Attr::Static {
+            name,
             value,
             js,
             start,
         };
         let Some(tag) = tag else {
-            return plain(name, value, js);
+            return plain(name.clone(), value, js);
         };
         if let StaticValue::Text(text) = &value {
-            if PROPERTY_ONLY.contains(&name) {
-                return property(name, json_string(text));
+            if PROPERTY_ONLY.contains(&name.as_ref()) {
+                return property(name.clone(), json_string(text));
             }
             // A literal script URL is not written into the template: it goes through the checked
             // attribute writer, which refuses it (and warns in development).
             // The React spelling is checked as well: `xlinkHref` is the attribute `xlink:href` in SVG.
             if is_url_attribute(name) && is_script_url(text) {
-                return property(name, json_string(text));
+                return property(name.clone(), json_string(text));
             }
         }
         if name == "defaultChecked" {
-            return plain("checked", StaticValue::True, None);
+            return plain(Cow::Borrowed("checked"), StaticValue::True, None);
         }
         // The template parser would rewrite the value (CR becomes LF, NUL becomes U+FFFD): like a
         // literal child with such text, it is not written into the markup but set at run time.
@@ -415,19 +418,24 @@ impl<'t, 'a> Ctx<'t, 'a> {
                     StaticValue::Text(text) => text.as_str(),
                     StaticValue::True => "",
                 };
-                return property("value", json_string(text));
+                let name = if tag == "select" {
+                    name.clone()
+                } else {
+                    Cow::Borrowed("value")
+                };
+                return property(name, json_string(text));
             }
             if unsafe_text && let StaticValue::Text(text) = &value {
-                return property("value", json_string(text));
+                return property(Cow::Borrowed("value"), json_string(text));
             }
             if name == "defaultValue" {
-                return plain("value", value, None);
+                return plain(Cow::Borrowed("value"), value, None);
             }
         }
         if unsafe_text && let StaticValue::Text(text) = &value {
-            return property(name, json_string(text));
+            return property(name.clone(), json_string(text));
         }
-        plain(name, value, js)
+        plain(name.clone(), value, js)
     }
 
     /// `dangerouslySetInnerHTML={{ __html }}` is `innerHTML`: a property write of the markup.
@@ -482,7 +490,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
                 if let Some(Constant::Str(text)) = self.constant(html)? {
                     return Ok(Self::static_attribute(
                         Some(tag),
-                        "innerHTML",
+                        &Cow::Borrowed("innerHTML"),
                         StaticValue::Text(text),
                         attribute,
                         attribute_ix,
@@ -490,7 +498,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
                     ));
                 }
                 return Ok(Attr::Expr {
-                    name: "innerHTML".to_string(),
+                    name: Cow::Borrowed("innerHTML"),
                     expr: self.expr(html, ns)?,
                     start: attribute.span.start,
                 });
@@ -504,7 +512,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
         }
         let text = format!("({})?.__html", self.text_in(inner, ns)?);
         Ok(Attr::Expr {
-            name: "innerHTML".to_string(),
+            name: Cow::Borrowed("innerHTML"),
             expr: ExprIR {
                 text: Cow::Owned(text),
                 node: inner,
@@ -882,13 +890,13 @@ impl<'t, 'a> Ctx<'t, 'a> {
             _ => return fail_span("BAD_TAG", "Malformed element.", start, end),
         };
         let info = self.tag_info(&element.opening_element.name)?;
-        let lower_tag = info.name.to_lowercase();
+        let lower_tag = lowercase(&info.name);
         let attrs = self.lower_attrs(
             &element.opening_element.attributes,
             if info.component {
                 None
             } else {
-                Some(lower_tag.as_str())
+                Some(lower_tag.as_ref())
             },
             ns,
         )?;
@@ -912,7 +920,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
             ancestors.pop();
             let children = children?;
             return Ok(RootIR::Component(ComponentIR {
-                callee: info.name,
+                callee: info.name.into_owned(),
                 attrs,
                 children,
                 start,
@@ -920,7 +928,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
         }
         let mut child_ns = ns;
         let mut own = ns;
-        if ns == Namespace::Html && SVG_ONLY_TAGS.contains(&info.name.as_str()) {
+        if ns == Namespace::Html && SVG_ONLY_TAGS.contains(&info.name.as_ref()) {
             own = Namespace::Svg;
             child_ns = Namespace::Svg;
         }
@@ -941,13 +949,17 @@ impl<'t, 'a> Ctx<'t, 'a> {
             child_ns,
             depth,
             ancestors,
-            !NO_TEXT_FOLD.contains(&info.name.as_str()),
+            !NO_TEXT_FOLD.contains(&info.name.as_ref()),
         );
+        // The chain of open elements still ends with this one: what the children are checked against.
+        let checked = children.and_then(|children| {
+            if own == Namespace::Html {
+                self.validate_children(&info.name, &children, node, ancestors)?;
+            }
+            Ok(children)
+        });
         ancestors.pop();
-        let children = children?;
-        if own == Namespace::Html {
-            self.validate_children(&info.name, &children, node, ancestors)?;
-        }
+        let children = checked?;
         if info.name == "textarea"
             && own == Namespace::Html
             && let Some(folded) = textarea_value(self.tree, &children, &attrs)
@@ -964,7 +976,7 @@ impl<'t, 'a> Ctx<'t, 'a> {
             )));
         }
         let children = if own == Namespace::Html
-            && matches!(info.name.as_str(), "script" | "style" | "title")
+            && matches!(info.name.as_ref(), "script" | "style" | "title")
         {
             join_text_children(children)
         } else {
@@ -986,21 +998,20 @@ impl<'t, 'a> Ctx<'t, 'a> {
         parent: &str,
         children: &[ChildIR],
         node: NodeIx,
-        ancestors: &[&str],
+        chain: &[&str],
     ) -> Result<()> {
         let (start, end) = (self.tree.start(node), self.tree.end(node));
+        let ancestors = chain.split_last().map_or(chain, |(_, ancestors)| ancestors);
         if let Some(problem) = self_nesting_problem(parent, ancestors) {
             return fail_span("INVALID_HTML_NESTING", problem, start, end);
         }
-        let mut chain: Vec<&str> = ancestors.to_vec();
-        chain.push(parent);
         let strict_parent = matches!(parent, "table" | "tbody" | "thead" | "tfoot" | "tr");
         for child in children {
             match child {
                 ChildIR::Element(element) => {
                     let problem = nesting_problem(parent, &element.tag).or_else(|| {
                         if element.ns == Namespace::Html {
-                            ancestor_problem(&element.tag, &chain)
+                            ancestor_problem(&element.tag, chain)
                         } else {
                             None
                         }
@@ -1134,7 +1145,7 @@ fn textarea_value<'a>(
         .iter()
         .any(|child| matches!(child, ChildIR::Slot(expr) if expr.dynamic));
     Some(Attr::Expr {
-        name: "value".to_string(),
+        name: Cow::Borrowed("value"),
         expr: ExprIR {
             text,
             node: first.node,

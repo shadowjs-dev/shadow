@@ -21,6 +21,8 @@ const MAX_ACCESSOR_LAYERS = 1000;
  * @internal
  */
 export function escapeHtml(text: string): string {
+  // Most text has nothing to escape, and finding that out is all it should cost.
+  if (text.search(HTML_SPECIAL) === -1) return text;
   return text.replace(HTML_SPECIAL, (char) => HTML_ESCAPES[char] ?? char);
 }
 
@@ -41,36 +43,29 @@ export function resolveValue(value: unknown): unknown {
   return current;
 }
 
-/** Writes the markup for one resolved value that is not an array; `text` encodes the text of a string. */
-function appendLeaf(value: unknown, out: string[], text: (value: string) => string): void {
-  if (value === null || value === undefined || typeof value === "boolean") return;
-  if (typeof value === "string") {
-    out.push(text(value));
-    return;
-  }
+/** The markup for one resolved value that is not an array; `text` encodes the text of a string. */
+function leaf(value: unknown, text: (value: string) => string): string {
+  if (typeof value === "string") return text(value);
+  if (value === null || value === undefined || typeof value === "boolean") return "";
   // Numbers and bigints never contain markup characters.
-  if (typeof value === "number" || typeof value === "bigint") {
-    out.push(String(value));
-    return;
-  }
+  if (typeof value === "number" || typeof value === "bigint") return String(value);
   if (typeof value === "symbol") {
-    throw invalid("UNRECOGNIZED_INSERT_VALUE", "A symbol cannot be rendered.");
+    throw invalid("UNRECOGNIZED_INSERT_VALUE", __DEV__ ? "A symbol cannot be rendered." : "");
   }
-  if (isSsrNode(value)) {
-    out.push(value.t);
-    return;
-  }
+  if (isSsrNode(value)) return value.t;
   // Any other object is not trusted markup. Dev fails loudly; production renders nothing.
   if (typeof value === "object") {
     if (__DEV__) {
       throw invalid(
         "UNRECOGNIZED_INSERT_VALUE",
-        "A plain object cannot be rendered. Use a string, a number, an array or an SsrNode.",
+        __DEV__
+          ? "A plain object cannot be rendered. Use a string, a number, an array or an SsrNode."
+          : "",
       );
     }
-    return;
+    return "";
   }
-  out.push(text(String(value)));
+  return text(String(value));
 }
 
 /**
@@ -110,23 +105,23 @@ export function escape(value: unknown): string {
  * @internal
  */
 export function render(value: unknown, text: (value: string) => string): string {
-  const out: string[] = [];
+  let item = resolveValue(value);
+  // Almost every value is a single one: no walk, and nothing to allocate for it.
+  if (!Array.isArray(item)) return leaf(item, text);
+  let out = "";
   const frames: unknown[][] = [];
   const cursors: number[] = [];
   const open = new Set<unknown[]>();
-  let item: unknown = value;
   for (;;) {
-    const resolved = resolveValue(item);
-    if (Array.isArray(resolved)) {
-      if (open.has(resolved)) throw new TypeError("escape(): an array contains itself.");
-      open.add(resolved);
-      frames.push(resolved);
+    if (Array.isArray(item)) {
+      if (open.has(item)) throw new TypeError("escape(): an array contains itself.");
+      open.add(item);
+      frames.push(item);
       cursors.push(0);
     } else {
-      appendLeaf(resolved, out, text);
+      out += leaf(item, text);
     }
     // Find the next item, closing every array that has no items left.
-    let next: unknown;
     let found = false;
     while (!found && frames.length > 0) {
       const top = frames.length - 1;
@@ -135,7 +130,7 @@ export function render(value: unknown, text: (value: string) => string): string 
       if (frame === undefined) break;
       if (cursor < frame.length) {
         cursors[top] = cursor + 1;
-        next = frame[cursor];
+        item = resolveValue(frame[cursor]);
         found = true;
       } else {
         frames.pop();
@@ -143,7 +138,6 @@ export function render(value: unknown, text: (value: string) => string): string 
         open.delete(frame);
       }
     }
-    if (!found) return out.join("");
-    item = next;
+    if (!found) return out;
   }
 }

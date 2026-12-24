@@ -193,7 +193,7 @@ describe("React props that have no DOM form", () => {
 
   it("[RC-PROP-06] a select's defaultValue selects the matching option", () => {
     expect(dom("<select defaultValue={p.v}><option>a</option></select>")).toContain(
-      "setSelectValue(_el$, p.v)",
+      "setSelectValue(_el$, p.v, true)",
     );
   });
 });

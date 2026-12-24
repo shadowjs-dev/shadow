@@ -1,5 +1,6 @@
 import { DEVTOOLS_EVENT, devtoolsReport } from "@shadow-js/core/extend";
 import { warnEvent } from "./diagnostics";
+import { removeNode } from "./reconcile";
 
 /** What a hydration pass in progress knows. Exists only while `hydrate()` runs its synchronous pass. */
 interface HydrationState {
@@ -8,7 +9,7 @@ interface HydrationState {
   /** Told about each mismatch the pass repaired (the `onRecoverableError` option). */
   readonly recoverable: ((error: unknown) => void) | undefined;
   /** Region contents taken out of each claimed parent, in document order. */
-  readonly pending: WeakMap<Node, Node[][]>;
+  readonly pending: Map<Node, Node[][]>;
   /** The content of every region lifted out of a claimed element, in document order (read by `NoHydration`). */
   readonly lifted: Node[][];
 }
@@ -20,12 +21,33 @@ export function beginClaiming(
   registry: Map<string, Element>,
   recoverable?: (error: unknown) => void,
 ): void {
-  state = { registry, recoverable, pending: new WeakMap(), lifted: [] };
+  state = { registry, recoverable, pending: new Map(), lifted: [] };
+}
+
+/** Adds the elements at and below `root` that carry a hydration key to `registry`. @internal */
+export function registerKeys(registry: Map<string, Element>, root: Node): void {
+  const add = (element: Element): void => {
+    const key = element.getAttribute("data-hk");
+    if (key !== null) registry.set(key, element);
+  };
+  if (root.nodeType === 1) add(root as Element);
+  (root as Partial<ParentNode>).querySelectorAll?.("[data-hk]").forEach(add);
 }
 
 /** Ends the claiming pass. @internal */
 export function endClaiming(): void {
   state = null;
+}
+
+/**
+ * Removes the content of the regions that nothing adopted during the pass and that was left in place, so the page shows
+ * what the client rendered.
+ * @internal
+ */
+export function dropUntakenRegions(): void {
+  for (const [parent, queue] of state?.pending ?? []) {
+    for (const node of queue.flat()) removeNode(parent, node);
+  }
 }
 
 /**
@@ -48,11 +70,12 @@ export function isClaiming(): boolean {
   return state !== null;
 }
 
-function isMarker(node: Node, data: string): boolean {
-  if (node.nodeType !== 8) return false;
+/** 1 for a comment that opens a region, -1 for one that closes it, 0 for any other node. */
+function markerStep(node: Node): number {
+  if (node.nodeType !== 8) return 0;
   const text = (node as Comment).data;
   // `[b:ID` opens a Suspense boundary region (streaming); it hydrates like a plain region.
-  return text === data || (data === "[" && text.startsWith("[b:"));
+  return text === "[" || text.startsWith("[b:") ? 1 : text === "]" ? -1 : 0;
 }
 
 /**
@@ -60,43 +83,54 @@ function isMarker(node: Node, data: string): boolean {
  * contents are lifted out (to be re-inserted by `insert`), marker comments are removed and text
  * nodes are merged again. Iterative; static elements below the root are walked, regions are not
  * (their contents belong to other templates, claimed later through the registry).
+ *
+ * The content of a region that is alone in its parent and last in it stays where it is: the template has nothing after
+ * it, so no walk of the template reaches it, and `takeRegion` would put it back in the same place. The rows of a list
+ * and the text of a cell are such regions, and moving them twice makes the browser lay them out again.
  */
-function prepare(root: Element, pending: WeakMap<Node, Node[][]>, lifted: Node[][]): void {
+function prepare(root: Element, pending: Map<Node, Node[][]>, lifted: Node[][]): void {
   const stack: Element[] = [root];
   while (stack.length > 0) {
     const parent = stack.pop() as Element;
+    const queue: Node[][] = [];
+    // The text node right before `child` in the shape of the template, which has one where the server has two.
+    let text: Text | undefined;
     let child: ChildNode | null = parent.firstChild;
     while (child !== null) {
       const following: ChildNode | null = child.nextSibling;
-      if (isMarker(child, "[")) {
-        const content: Node[] = [];
-        let depth = 1;
-        let cursor: ChildNode | null = child.nextSibling;
-        while (cursor !== null) {
-          if (isMarker(cursor, "[")) depth += 1;
-          else if (isMarker(cursor, "]")) {
-            depth -= 1;
-            if (depth === 0) break;
-          }
-          content.push(cursor);
-          cursor = cursor.nextSibling;
+      if (markerStep(child) !== 1) {
+        const type = child.nodeType;
+        if (type === 1) stack.push(child as Element);
+        if (type !== 3) text = undefined;
+        else if (text === undefined) text = child as Text;
+        else {
+          text.data += (child as Text).data;
+          parent.removeChild(child);
         }
-        const after: ChildNode | null = cursor === null ? null : cursor.nextSibling;
-        lifted.push(content);
-        for (const node of content) parent.removeChild(node);
-        parent.removeChild(child);
-        if (cursor !== null) parent.removeChild(cursor);
-        const queue = pending.get(parent);
-        if (queue === undefined) pending.set(parent, [content]);
-        else queue.push(content);
-        child = after;
+        child = following;
         continue;
       }
-      if (child.nodeType === 1) stack.push(child as Element);
-      child = following;
+      const content: Node[] = [];
+      let depth = 1;
+      let cursor = following;
+      while (cursor !== null) {
+        depth += markerStep(cursor);
+        if (depth === 0) break;
+        content.push(cursor);
+        cursor = cursor.nextSibling;
+      }
+      const after: ChildNode | null = cursor === null ? null : cursor.nextSibling;
+      lifted.push(content);
+      parent.removeChild(child);
+      if (cursor !== null) parent.removeChild(cursor);
+      if (after !== null || queue.length > 0) {
+        for (const node of content) parent.removeChild(node);
+      }
+      queue.push(content);
+      pending.set(parent, queue);
+      child = after;
     }
   }
-  root.normalize();
 }
 
 /**
@@ -237,7 +271,8 @@ export function checkClaimedText(
     if (typeof part !== "string") return;
     expected += part;
   }
-  if (expected === server) return;
+  // The HTML parser turns a carriage return into a line feed, so the server's text never holds one.
+  if (expected === server || expected.replace(/\r\n?/g, "\n") === server) return;
   const detail = `expected text "${snippet(expected, 40)}" but the server sent text "${snippet(server, 40)}"`;
   warnEvent("HYDRATION_TEXT_MISMATCH", detail);
   devtoolsReport(DEVTOOLS_EVENT.HYDRATION_MISMATCH, detail, undefined, undefined);
@@ -283,7 +318,10 @@ export function takeRegion(parent: Node, anchorNode: Node | null): Node[] | unde
   if (current === null) return undefined;
   const content = current.pending.get(parent)?.shift();
   if (content === undefined) return isTextOnly(parent) ? Array.from(parent.childNodes) : undefined;
-  for (const node of content) parent.insertBefore(node, anchorNode);
+  for (const node of content) {
+    // Content that was left in place (see `prepare`) already is at the end of the parent.
+    if (anchorNode !== null || node.parentNode !== parent) parent.insertBefore(node, anchorNode);
+  }
   return content;
 }
 
@@ -364,21 +402,12 @@ export function claimPortal(key: string | undefined): Node[] | undefined {
   // The content stays where the server put it (the region adopts it in place); only the markers go.
   const content: Node[] = [];
   for (const node of nodes.slice(open + 1, close)) {
-    if (node.nodeType === 8 && isRegionMarker(node as Comment)) body.removeChild(node);
+    if (isRegionMarker(node)) body.removeChild(node);
     else content.push(node);
   }
   body.removeChild(nodes[open] as Node);
   body.removeChild(nodes[close] as Node);
-  for (const node of content) {
-    if (node.nodeType !== 1) continue;
-    const element = node as Element;
-    const own = element.getAttribute("data-hk");
-    if (own !== null) current.registry.set(own, element);
-    for (const keyed of Array.from(element.querySelectorAll("[data-hk]"))) {
-      const hk = keyed.getAttribute("data-hk");
-      if (hk !== null) current.registry.set(hk, keyed);
-    }
-  }
+  for (const node of content) registerKeys(current.registry, node);
   return content;
 }
 
@@ -401,8 +430,7 @@ export function releaseUnclaimedPortals(body: Node): void {
     );
     const last = close === -1 ? open : close;
     for (let i = open; i <= last; i += 1) {
-      const node = nodes[i] as Node;
-      if (node.parentNode === body) body.removeChild(node);
+      removeNode(body, nodes[i] as Node);
     }
     open = last;
   }
@@ -412,6 +440,7 @@ function isComment(node: Node, data: string): boolean {
   return node.nodeType === 8 && (node as Comment).data === data;
 }
 
-function isRegionMarker(comment: Comment): boolean {
-  return comment.data === "[" || comment.data === "]";
+/** True for the comments around a plain region. @internal */
+export function isRegionMarker(node: Node): boolean {
+  return isComment(node, "[") || isComment(node, "]");
 }

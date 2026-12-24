@@ -41,7 +41,7 @@ pub enum Attr<'a> {
     /// A value known at build time.
     Static {
         /// Attribute name as written.
-        name: String,
+        name: Cow<'a, str>,
         /// The value.
         value: StaticValue,
         /// JavaScript source of the value when it is not a string (numbers), used for component props.
@@ -52,7 +52,7 @@ pub enum Attr<'a> {
     /// An expression.
     Expr {
         /// Attribute name as written.
-        name: String,
+        name: Cow<'a, str>,
         /// The expression.
         expr: ExprIR<'a>,
         /// Start of the attribute in the source.
@@ -71,7 +71,7 @@ pub enum Attr<'a> {
 #[derive(Debug, Clone)]
 pub struct ElementIR<'a> {
     /// Tag name.
-    pub tag: String,
+    pub tag: Cow<'a, str>,
     /// Namespace of the element itself.
     pub ns: Namespace,
     /// A custom element (a tag with a hyphen).
@@ -91,7 +91,7 @@ impl<'a> ElementIR<'a> {
     /// Creates an element and works out [`ElementIR::dynamic_parts`].
     #[must_use]
     pub fn new(
-        tag: String,
+        tag: Cow<'a, str>,
         ns: Namespace,
         custom: bool,
         attrs: Vec<Attr<'a>>,

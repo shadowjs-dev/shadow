@@ -126,6 +126,10 @@ export interface Hooks {
   place(effect: Computation, inLane: boolean): void;
   /** An urgent write reached an effect that waits in the lane or is parked: it moves to the urgent queue. */
   promote(effect: Computation): void;
+  /**
+   * Whether a write that reached a memo goes on to its readers. `fresh` says the memo was up to date until this write.
+   */
+  passes(memo: Computation, fresh: boolean): boolean;
   /** Forgets the lane queues (the flush loop guard). */
   clear(): void;
   /** Keeps `node` for a transition when `error` is a suspension; returns false for any other error. */

@@ -60,7 +60,6 @@ function stashBetween(start: Node, end: Node): Stash | undefined {
     if (node.nodeType === 1) {
       const element = node as HTMLElement;
       elements.push([element, element.style.display]);
-      element.style.display = "none";
       for (const scrollable of [element, ...Array.from(element.querySelectorAll("*"))]) {
         if (scrollable.scrollTop !== 0 || scrollable.scrollLeft !== 0) {
           scrolls.push([scrollable, scrollable.scrollTop, scrollable.scrollLeft]);
@@ -73,10 +72,16 @@ function stashBetween(start: Node, end: Node): Stash | undefined {
     }
     node = next;
   }
+  // Hidden after every offset was read: an element that is not displayed has none, and the browser lays the page out
+  // once instead of once per element.
+  for (const [element] of elements) element.style.display = "none";
   return { elements, texts, scrolls, focus };
 }
 
-/** Puts back what {@link stashBetween} changed. Texts are restored last-to-first, so each finds its next. */
+/**
+ * Puts back what {@link stashBetween} changed, except `display`, which {@link Activity} does before the effects run.
+ * Texts are restored last-to-first, so each finds its next.
+ */
 function restore(stash: Stash, end: Node): void {
   for (let i = stash.texts.length - 1; i >= 0; i -= 1) {
     const entry = stash.texts[i];
@@ -84,7 +89,6 @@ function restore(stash: Stash, end: Node): void {
     const before = entry.next !== null && entry.next.parentNode === entry.parent ? entry.next : end;
     entry.parent.insertBefore(entry.text, before);
   }
-  for (const [element, display] of stash.elements) element.style.display = display;
   for (const [element, top, left] of stash.scrolls) {
     element.scrollTop = top;
     element.scrollLeft = left;
@@ -144,19 +148,24 @@ export function Activity(props: ActivityProps): Accessor<unknown> {
   const end = document.createTextNode("");
   const [hidden, setHidden] = useSignal(false);
   let paused = false;
+  let stash: Stash | undefined;
   // Pausing happens in the render phase, before the content's own effects can run.
   useRenderEffect(
     () => props.mode === "hidden",
     (isHidden) => {
       if (isHidden === paused) return;
       paused = isHidden;
+      // Before the content's effects run again: one that sets `display` has the last word. (There is a stash to hide
+      // again only when both changes came before the effect below ran.)
+      for (const [element, display] of stash?.elements ?? []) {
+        element.style.display = isHidden ? "none" : display;
+      }
       if (isHidden) pauseOwner(content);
       else resumeOwner(content);
       setHidden(isHidden);
     },
   );
   // Runs after the DOM is committed (a user effect), so the nodes it hides exist.
-  let stash: Stash | undefined;
   useEffect(() => {
     if (hidden()) {
       if (stash === undefined) stash = stashBetween(start, end);

@@ -237,14 +237,19 @@ export function disposeChildren(owner: Owner): void {
  */
 export function finishDisposal(): void {
   rt.disposing -= 1;
-  if (rt.disposing > 0 || rt.flushing || rt.uncaught.length === 0) return;
+  if (rt.disposing > 0 || rt.flushing) return;
+  throwUncaught(__DEV__ ? "Several errors were thrown while disposing." : "SHADOW_DISPOSE_ERRORS");
+}
+
+/**
+ * Throws the errors nobody handled, if any: one on its own, several as an `AggregateError` with `message`.
+ * @internal
+ */
+export function throwUncaught(message: string): void {
   const errors = rt.uncaught;
+  if (errors.length === 0) return;
   rt.uncaught = [];
-  if (errors.length === 1) throw errors[0];
-  throw new AggregateError(
-    errors,
-    __DEV__ ? "Several errors were thrown while disposing." : "SHADOW_DISPOSE_ERRORS",
-  );
+  throw errors.length === 1 ? errors[0] : new AggregateError(errors, message);
 }
 
 /**

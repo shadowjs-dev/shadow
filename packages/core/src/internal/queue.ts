@@ -1,4 +1,4 @@
-import { CLEAN, FLAG_LANE, FLAG_PARKED, FLAG_QUEUED, FLAG_RENDER, FLAG_TRANSITION } from "./flags";
+import { FLAG_LANE, FLAG_PARKED, FLAG_QUEUED, FLAG_RENDER, FLAG_TRANSITION } from "./flags";
 import type { Computation } from "./graph";
 import { rt } from "./state";
 
@@ -20,8 +20,7 @@ export function place(effect: Computation, lane: boolean): void {
     return;
   }
   effect.flags = (effect.flags & ~(FLAG_PARKED | FLAG_TRANSITION)) | FLAG_QUEUED;
-  if ((effect.flags & FLAG_RENDER) !== 0) renderQueue.push(effect);
-  else userQueue.push(effect);
+  ((effect.flags & FLAG_RENDER) !== 0 ? renderQueue : userQueue).push(effect);
 }
 
 /** Queues an effect for the current write: a transition write joins the lane. */
@@ -32,17 +31,4 @@ export function enqueue(effect: Computation): void {
 /** True when an urgent effect is waiting. */
 export function hasPending(): boolean {
   return renderQueue.length > 0 || userQueue.length > 0;
-}
-
-/** Drops everything queued (used when a flush is aborted by the loop guard). */
-export function clearQueues(): void {
-  for (const queue of [renderQueue, userQueue]) {
-    for (const effect of queue) {
-      effect.flags &= ~(FLAG_QUEUED | FLAG_TRANSITION);
-      // Back to CLEAN so the next write can notify (and re-queue) this effect again.
-      effect.state = CLEAN;
-    }
-    queue.length = 0;
-  }
-  rt.hooks?.clear();
 }

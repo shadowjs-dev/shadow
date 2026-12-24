@@ -31,3 +31,5 @@ export const FLAG_LANE = 512;
 export const FLAG_TRANSITION = 1024;
 /** Effect was due while its owner was paused: it waits, unqueued, until the owner resumes. */
 export const FLAG_PARKED = 2048;
+/** Memo that a transition write made stale: an urgent write goes through it, to promote the effects below. */
+export const FLAG_VIA_LANE = 4096;

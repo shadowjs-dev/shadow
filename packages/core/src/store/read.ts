@@ -1,4 +1,4 @@
-import { isReservedKey, isWrappable, readRaw, unwrapValue } from "./nodes";
+import { isReservedKey, isWrappable, unwrapValue } from "./nodes";
 import type { Mutable, Store } from "./types";
 
 /**
@@ -55,7 +55,7 @@ export function snapshot<T>(store: Store<T>): Mutable<T> {
     if (copy === undefined) continue;
     for (const key of Object.keys(source)) {
       if (isReservedKey(key)) continue;
-      const value = unwrapValue(readRaw(source, key));
+      const value = unwrapValue(Reflect.get(source, key));
       if (isWrappable(value)) {
         let child = copies.get(value);
         if (child === undefined) {

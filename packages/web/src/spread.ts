@@ -3,7 +3,7 @@ import { setAttribute, setAttributeNS, setBoolAttribute } from "./attributes";
 import { autoFocus } from "./autofocus";
 import { applyClass, asRecord, classList, style } from "./class-style";
 import { bindEvent } from "./events";
-import { bindRegion, createRegion, watchCommits } from "./insert";
+import { bindRegion, createRegion } from "./insert";
 import { claims } from "./internal/hydration-hooks";
 import { attributeName, eventPlan, IGNORED_KEYS, isFlagAttribute } from "./internal/react-names";
 import { plainText, setSelectValue } from "./select-value";
@@ -104,8 +104,9 @@ function applyKey(
     return;
   }
   if (!svg && (key === "value" || key === "defaultValue") && el instanceof HTMLSelectElement) {
-    // A select's value may be an array (`multiple`).
-    setSelectValue(el, value);
+    // A select's value may be an array (`multiple`). A `value` has the last word, wherever `defaultValue` stands.
+    const initial = key === "defaultValue";
+    if (!initial || state.values.get("value") === undefined) setSelectValue(el, value, initial);
     return;
   }
   if (!svg && LIVE_PROPERTIES.test(key) && key in el && !isMeasure(el, key)) {
@@ -227,22 +228,8 @@ export function spread(el: Element, props: unknown, isSVG = false, skipChildren 
       : undefined;
     const region = createRegion(el, null, initial);
     bindRegion(region, () => (read() as { readonly children?: unknown } | null)?.children);
-    followOptions(el, isSVG, state);
   }
   applyProps(el, read, isSVG, state);
-}
-
-/**
- * New options replace the ones that held the selection, and the value effect does not read
- * `children`: a select spread selects its value again after every commit to its children, as the
- * compiled path does.
- */
-function followOptions(el: Element, isSVG: boolean, state: SpreadState): void {
-  if (isSVG || !(el instanceof HTMLSelectElement)) return;
-  watchCommits(el, () => {
-    const key = state.values.has("value") ? "value" : "defaultValue";
-    if (state.values.has(key)) setSelectValue(el, state.values.get(key));
-  });
 }
 
 /** The bookkeeping of a spread that has applied nothing yet. */
@@ -260,7 +247,6 @@ function newState(): SpreadState {
 export function spreadProps(el: Element, props: unknown, isSVG: boolean): void {
   if (props === null || (typeof props !== "object" && typeof props !== "function")) return;
   const state = newState();
-  followOptions(el, isSVG, state);
   applyProps(
     el,
     () => (typeof props === "function" ? (props as () => unknown)() : props),

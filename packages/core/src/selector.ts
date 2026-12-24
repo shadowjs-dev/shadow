@@ -41,7 +41,8 @@ function setEntry(entry: Entry, selected: boolean): void {
  * The source is tracked by a render-phase effect in the current owner. Create the selector before
  * its consumers, so that each consumer runs once per change. Calling `isSelected` outside a tracked
  * context reads the source directly and creates no subscription. The default equality is `===`,
- * so `NaN` never matches.
+ * so `NaN` never matches. Inside a `batch` that wrote the source, a tracked read still gives the answer
+ * from before the write until the batch ends, when its readers run again.
  *
  * @param source The value that selects keys. Tracked.
  * @param equals Optional `(key, value) => boolean`. Undefined uses `key === value`.

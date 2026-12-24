@@ -1,4 +1,7 @@
-import { notify as notifySource, SignalNode, track } from "../extend";
+import { isTracking, notify as notifySource, SignalNode, track } from "../extend";
+
+/** Internal protocol shared with `list.ts` (zero cross-module import) for bulk array reads. */
+const TRACK_ARRAY = Symbol.for("shadow.array");
 
 /** Keys that could reach `Object.prototype` if written; they are never stored as own properties. */
 const RESERVED_KEYS: ReadonlySet<string> = /* @__PURE__ */ new Set([
@@ -10,20 +13,102 @@ const RESERVED_KEYS: ReadonlySet<string> = /* @__PURE__ */ new Set([
 /**
  * Tracking state of one plain object or array. Signals are created lazily, on the first read made
  * inside a tracked computation, so untracked data costs one small record per object.
+ *
+ * It is also the handler of the read-only proxy, so a read finds its state without a lookup: every
+ * read subscribes the running computation to the property it touches.
  */
-export interface NodeState {
+export class NodeState implements ProxyHandler<object> {
   /**
    * One signal per property read in a tracked context, keyed by property name. Up to 8 keys live
    * in a flat `[key, signal, ...]` array (avoiding a 220-byte V8 Map per small record); beyond that
    * it promotes to a Map with periodic unobserved-key sweeps (see `signalFor`).
    */
-  signals: Array<string | SignalNode<number>> | Map<string, SignalNode<number>> | null;
+  signals: Array<string | SignalNode<number>> | Map<string, SignalNode<number>> | null = null;
   /** Notified when a property is added or removed, or an array changes length. */
-  keys: SignalNode<number> | null;
+  keys: SignalNode<number> | null = null;
   /** Notified when any element or length of a tracked array changes (bulk list iteration). */
-  elements: SignalNode<number> | null;
+  elements: SignalNode<number> | null = null;
   /** The read-only proxy for this object, created on first read. */
-  proxy: object | null;
+  proxy: object | null = null;
+  /** Reads of this array so far, until `isPlainList` has looked at it: then -1 (plain) or NaN. */
+  reads = 0;
+
+  get(target: object, key: string | symbol, receiver: object): unknown {
+    if (typeof key === "symbol") {
+      if (key === TRACK_ARRAY && Array.isArray(target) && !Object.isFrozen(target)) {
+        if (isTracking()) {
+          this.elements ??= new SignalNode(0, false);
+          track(this.elements);
+        }
+        const len = target.length;
+        const out = new Array<unknown>(len);
+        for (let i = 0; i < len; i += 1) {
+          const item: unknown = target[i];
+          out[i] = isWrappable(item) ? readProxyOf(item) : item;
+        }
+        return out;
+      }
+      return Reflect.get(target, key);
+    }
+    if (hidesPrototype(target, key)) return undefined;
+    trackProperty(this, key);
+    if (isPlainList(this, target)) {
+      const value: unknown = (target as Record<string, unknown>)[key];
+      // Frozen since: a proxy must report the very value of a property that can never change.
+      return isWrappable(value) && !Object.isFrozen(target) ? readProxyOf(value) : value;
+    }
+    return readProp(target, key, receiver, readProxyOf);
+  }
+  has(target: object, key: string | symbol): boolean {
+    if (typeof key !== "symbol") trackProperty(this, key);
+    return Reflect.has(target, key);
+  }
+  ownKeys(target: object): Array<string | symbol> {
+    this.trackKeys();
+    return Reflect.ownKeys(target);
+  }
+  trackKeys(): void {
+    if (isTracking()) {
+      this.keys ??= new SignalNode(0, false);
+      track(this.keys);
+    }
+  }
+  getOwnPropertyDescriptor(target: object, key: string | symbol): PropertyDescriptor | undefined {
+    // `Object.hasOwn` asks here. So does `Object.keys`, once per key, so it is the key set that is tracked and not the key.
+    this.trackKeys();
+    return describeChild(target, key, readProxyOf);
+  }
+  set(_target: object, key: string | symbol): never {
+    throw readOnly(key);
+  }
+  deleteProperty(_target: object, key: string | symbol): never {
+    throw readOnly(key);
+  }
+  defineProperty(_target: object, key: string | symbol): never {
+    throw readOnly(key);
+  }
+  setPrototypeOf(): never {
+    throw readOnly("[[Prototype]]");
+  }
+  preventExtensions(): never {
+    throw readOnly("[[Extensible]]");
+  }
+}
+
+/**
+ * True for an array whose properties are all ordinary data, which can be read without asking for the
+ * descriptor of each one. It looks once, after as many reads as the array is long, so one read of a
+ * long list never pays for the whole list. Writes through the store keep an array ordinary.
+ */
+function isPlainList(node: NodeState, target: object): boolean {
+  if (node.reads >= 0 && Array.isArray(target) && ++node.reads > target.length) {
+    node.reads =
+      Object.getPrototypeOf(target) === Array.prototype &&
+      Object.values(Object.getOwnPropertyDescriptors(target)).every((at) => at.writable)
+        ? -1
+        : Number.NaN;
+  }
+  return node.reads < 0;
 }
 
 /** Raw object -> its tracking state. Keys are the raw data, so nothing is stamped on user objects. */
@@ -65,19 +150,8 @@ function containsProxy(root: object): boolean {
     }
     return false;
   };
-  while (stack.length > 0) {
-    const current = stack.pop() as object;
-    if (Array.isArray(current)) {
-      for (let i = 0, len = current.length; i < len; i += 1) {
-        if (check(current[i])) return true;
-      }
-    } else {
-      for (const key in current) {
-        if (Object.hasOwn(current, key) && check((current as Record<string, unknown>)[key])) {
-          return true;
-        }
-      }
-    }
+  for (let current = stack.pop(); current !== undefined; current = stack.pop()) {
+    if (Object.values(current).some(check)) return true;
   }
   return false;
 }
@@ -91,33 +165,25 @@ function containsProxy(root: object): boolean {
 export function unwrapDeep(value: unknown): unknown {
   const first = unwrapValue(value);
   if (first !== value || !isWrappable(first) || !containsProxy(first)) return first;
-  const copies = new Map<object, object>();
-  const copyOf = (source: object): object => {
-    const existing = copies.get(source);
-    if (existing !== undefined) return existing;
-    const made: object = Array.isArray(source) ? [] : Object.create(Object.getPrototypeOf(source));
-    copies.set(source, made);
+  const copies = new Map<unknown, object>();
+  const queue: object[] = [];
+  /** What stands for `source` in the copy: a raw object, a copy (filled later, from the queue) or the value itself. */
+  const copyOf = (source: unknown): unknown => {
+    const raw = unwrapValue(source);
+    if (raw !== source || !isWrappable(raw)) return raw;
+    let made = copies.get(raw);
+    if (made === undefined) {
+      made = Array.isArray(raw) ? [] : (Object.create(Object.getPrototypeOf(raw)) as object);
+      copies.set(raw, made);
+      queue.push(raw);
+    }
     return made;
   };
   const rootCopy = copyOf(first);
-  const queue: object[] = [first];
-  for (let head = 0; head < queue.length; head += 1) {
-    const source = queue[head] as object;
-    const target = copies.get(source) as object;
+  for (const source of queue) {
     for (const key of Object.keys(source)) {
-      const original: unknown = Reflect.get(source, key);
-      let member: unknown = original;
-      if (typeof member === "object" && member !== null) {
-        const raw = RAW.get(member);
-        if (raw !== undefined) member = raw;
-        else if (isWrappable(member)) {
-          const known = copies.has(member);
-          member = copyOf(member);
-          if (!known) queue.push(original as object);
-        }
-      }
-      Object.defineProperty(target, key, {
-        value: member,
+      Object.defineProperty(copies.get(source), key, {
+        value: copyOf(Reflect.get(source, key)),
         enumerable: true,
         writable: true,
         configurable: true,
@@ -127,16 +193,78 @@ export function unwrapDeep(value: unknown): unknown {
   return rootCopy;
 }
 
-/** Reads an own or inherited property without tracking and without invoking proxies. */
-export function readRaw(target: object, key: string): unknown {
-  return Reflect.get(target, key);
+function readOnly(key: string | symbol): TypeError {
+  return new TypeError(
+    __DEV__
+      ? `ShadowStore: the store is read-only; ${typeof key === "symbol" ? key.toString() : `"${key}"`} can only be changed inside setStore((draft) => ...)`
+      : "SHADOW_STORE_READ_ONLY",
+  );
+}
+
+/**
+ * Reads `key` on `target` and wraps wrappable own writable values with `wrap`. Primitive reads
+ * return immediately after `Reflect.get`, avoiding `Object.hasOwn` and descriptor allocations.
+ */
+export function readProp(
+  target: object,
+  key: string,
+  receiver: object | undefined,
+  wrap: (raw: object) => object,
+): unknown {
+  const value: unknown = Reflect.get(target, key, receiver ?? target);
+  if (!isWrappable(value) || !Object.hasOwn(target, key)) return value;
+  const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
+  if (
+    descriptor === undefined ||
+    (receiver !== undefined && descriptor.get !== undefined) ||
+    (descriptor.configurable === false && descriptor.writable === false)
+  ) {
+    return value;
+  }
+  return wrap(value);
+}
+
+/** Descriptor passthrough that wraps the value the same way `get` does. */
+export function describeChild(
+  target: object,
+  key: string | symbol,
+  wrap: (raw: object) => object,
+): PropertyDescriptor | undefined {
+  const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
+  // Only a property that can never change must report its own value (a proxy invariant). One that is
+  // sealed but writable reports the view, as reading it does: the raw object would let a caller change
+  // the store with no notification.
+  if (
+    typeof key !== "symbol" &&
+    (descriptor?.configurable === true || descriptor?.writable === true) &&
+    isWrappable(descriptor.value)
+  ) {
+    descriptor.value = wrap(descriptor.value);
+  }
+  return descriptor;
+}
+
+/** `__proto__` is only reachable through the prototype chain, so the store never exposes it. */
+export function hidesPrototype(target: object, key: string): boolean {
+  return key === "__proto__" && !Object.hasOwn(target, key);
+}
+
+/** Returns the read-only proxy of a raw object. The same raw object always yields the same proxy. */
+export function readProxyOf(raw: object): object {
+  const node = nodeOf(raw);
+  if (node.proxy === null) {
+    const proxy = new Proxy(raw, node);
+    RAW.set(proxy, raw);
+    node.proxy = proxy;
+  }
+  return node.proxy;
 }
 
 /** Returns the tracking state of `raw`, creating an empty one on first use. */
-export function nodeOf(raw: object): NodeState {
+function nodeOf(raw: object): NodeState {
   let node = NODES.get(raw);
   if (node === undefined) {
-    node = { signals: null, keys: null, elements: null, proxy: null };
+    node = new NodeState();
     NODES.set(raw, node);
   }
   return node;
@@ -199,20 +327,8 @@ function signalFor(node: NodeState, key: string): SignalNode<number> {
 }
 
 /** Subscribes the running computation (if any) to one property of the object. */
-export function trackProperty(node: NodeState, key: string): void {
-  track(signalFor(node, key));
-}
-
-/** Subscribes the running computation (if any) to the key set of the object. */
-export function trackKeys(node: NodeState): void {
-  if (node.keys === null) node.keys = new SignalNode(0, false);
-  track(node.keys);
-}
-
-/** Subscribes the running computation (if any) to any element or length change of an array. */
-export function trackElements(node: NodeState): void {
-  if (node.elements === null) node.elements = new SignalNode(0, false);
-  track(node.elements);
+function trackProperty(node: NodeState, key: string): void {
+  if (isTracking()) track(signalFor(node, key));
 }
 
 /**
@@ -221,6 +337,17 @@ export function trackElements(node: NodeState): void {
  */
 function notify(signal: SignalNode<number> | null): void {
   if (signal !== null) notifySource(signal);
+}
+
+/** Notifies what depends on one property, and on the key set when `reshaped`; returns the state of `target`. */
+function announce(target: object, key: string, reshaped: boolean): NodeState | undefined {
+  const node = NODES.get(target);
+  if (node !== undefined) {
+    notifyKey(node, key);
+    if (reshaped) notify(node.keys);
+    notify(node.elements);
+  }
+  return node;
 }
 
 function isIndexKey(key: string): boolean {
@@ -257,10 +384,11 @@ export function writeRaw(target: object, key: string, value: unknown): boolean {
         : "SHADOW_STORE_RESERVED_KEY",
     );
   }
-  value = unwrapDeep(value);
   const array = Array.isArray(target);
   const had = Object.hasOwn(target, key);
-  if (had && Object.is(Reflect.get(target, key), value)) return false;
+  // Asked before the value is searched for proxies: data that stays where it is needs no search.
+  if (had && Object.is(Reflect.get(target, key), unwrapValue(value))) return false;
+  value = unwrapDeep(value);
   const before = array ? (target as unknown[]).length : 0;
   if (!Reflect.set(target, key, value)) {
     throw new TypeError(
@@ -269,18 +397,12 @@ export function writeRaw(target: object, key: string, value: unknown): boolean {
         : "SHADOW_STORE_PROP_READ_ONLY",
     );
   }
-  const node = NODES.get(target);
-  if (node === undefined) return true;
-  notifyKey(node, key);
-  if (!had) notify(node.keys);
-  if (array) {
-    notify(node.elements);
-    const after = (target as unknown[]).length;
-    if (after !== before) {
-      notifyKey(node, "length");
-      notify(node.keys);
-      if (after < before) notifyIndicesFrom(node, after);
-    }
+  const node = announce(target, key, !had);
+  const after = array ? (target as unknown[]).length : 0;
+  if (node !== undefined && after !== before) {
+    notifyKey(node, "length");
+    notify(node.keys);
+    if (after < before) notifyIndicesFrom(node, after);
   }
   return true;
 }
@@ -304,10 +426,6 @@ export function deleteRaw(target: object, key: string, cleanup = false): boolean
       __DEV__ ? `ShadowStore: property "${key}" cannot be deleted` : "SHADOW_STORE_DELETE",
     );
   }
-  const node = NODES.get(target);
-  if (node === undefined) return true;
-  notifyKey(node, key);
-  notify(node.keys);
-  if (Array.isArray(target)) notify(node.elements);
+  announce(target, key, true);
   return true;
 }

@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.4.0
+
+### Changed
+
+- `hydrate()` leaves the content of a region where the server put it when the region is alone at the end of its parent (list rows, the text of a cell) instead of taking it out and putting it back: hydrating 1,000 table rows takes 23% to 29% less time in Chromium.
+- Inserting one value or a flat list allocates no work arrays.
+- Server renders: a dynamic value that is not a list allocates nothing of its own, text with nothing to escape is passed on two to three times faster, and only the start of a URL is examined for a script scheme.
+
+### Security
+
+- Server markup: a style value can no longer end its own declaration with a comment, a line break in a string, or a quote or parenthesis inside an unquoted `url(...)` (`[SSR-CSS-1]`).
+- `data: text/html` (with spaces after `data:`) is refused in URL attributes like `data:text/html`, on the server and in the browser (`[SSR-URL-1]`).
+
+### Fixed
+
+- `renderToStream`: a component that `lazy()` is still loading streams in. The stream ended with `UNSERIALIZABLE_VALUE`, because the loaded component was put in the data (`[STM-LAZY-1]`).
+- `renderToStream`: a resource that fails no longer makes slower boundaries give up (`[STM-FAIL-1]`, `[STM-FAIL-2]`).
+- `renderToStream`: an error in a late boundary inside an `ErrorBoundary`, or with `onUncaughtError` set, leaves that boundary's fallback and the rest of the page arrives. It ended the stream (`[STM-ERR-1]`, `[STM-ERR-2]`). Sinks of `StreamContext` can have a `fail` method for it.
+- `<Activity>`: a `display` that changed while the content was hidden is kept when it is shown, and scroll offsets are read before anything is hidden, with one layout instead of one for each element (`[ACT-12]`, `[ACT-13]`).
+- `<Dynamic>` writes the attribute names of SVG elements on the server as in the browser (`stroke-width`, not `strokewidth`) (`[SSR-DYN-1]`).
+- `<select defaultValue>`: options that change after the user picked no longer bring the default back. `setSelectValue` has an optional third argument for it (`[CMP-AUD-06]`).
+- `classList`: a class that two keys list stays while one of them is on (`[CLS-14]`).
+- `hydrate()` in development no longer reports a text mismatch for a carriage return, which the HTML parser turns into a line feed (`[HYD-TXT-20]`).
+
 ## 1.3.0
 
 ### Changed

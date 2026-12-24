@@ -47,8 +47,8 @@ const SPECS: WeakMap<object, ReconcileSpec> = /* @__PURE__ */ new WeakMap();
  * @returns The spec, or `undefined` when `update` is not a `reconcile()` result.
  * @internal
  */
-export function specOf(update: object): ReconcileSpec | undefined {
-  return SPECS.get(update);
+export function specOf(update: unknown): ReconcileSpec | undefined {
+  return SPECS.get(update as object);
 }
 
 /**
@@ -95,11 +95,6 @@ export function reconcile<T>(next: T, options?: ReconcileOptions): Reconciler<T>
   return reconciler;
 }
 
-interface Frame {
-  readonly target: object;
-  readonly source: object;
-}
-
 /** Field name or function giving an item's identity; `undefined` means the item has none. */
 function identityOf(item: unknown, key: string | ((item: unknown) => unknown)): unknown {
   if (!isWrappable(item)) return undefined;
@@ -107,16 +102,17 @@ function identityOf(item: unknown, key: string | ((item: unknown) => unknown)): 
   return Object.hasOwn(item, key) ? Reflect.get(item, key) : undefined;
 }
 
-/** Same container kind: both arrays or both objects. */
-function sameKind(a: object, b: object): boolean {
-  return Array.isArray(a) === Array.isArray(b);
+/** Two containers of the same kind: both arrays or both objects. */
+function areAlike(a: unknown, b: unknown): boolean {
+  return isWrappable(a) && isWrappable(b) && Array.isArray(a) === Array.isArray(b);
 }
 
 /**
  * Applies a reconciler to the store root. The diff is iterative: pending (target, source) pairs
  * live on an explicit stack, so data nested thousands of levels deep cannot overflow the call
- * stack. Each pair is visited once, which also terminates on cyclic input. Not re-exported by any
- * entry: only the store setter calls it, inside its transaction.
+ * stack. Each target is merged once, which also terminates on cyclic input: an object that sits in two
+ * places of the store and gets different data in each is merged in the first and replaced in the second.
+ * Not re-exported by any entry: only the store setter calls it, inside its transaction.
  *
  * @param root The raw (unwrapped) object or array to update in place.
  * @param spec The reconciler's spec, from {@link specOf}.
@@ -127,49 +123,64 @@ function sameKind(a: object, b: object): boolean {
  */
 export function applyReconcile(root: object, spec: ReconcileSpec, label: string): void {
   const next = unwrapValue(spec.next);
-  if (!isWrappable(next) || !sameKind(root, next)) {
+  if (!areAlike(root, next)) {
     throw new TypeError(
       __DEV__
         ? `ShadowStore${label}: reconcile() needs data of the same shape as the store root (an object or an array)`
         : "SHADOW_STORE_RECONCILE_SHAPE",
     );
   }
-  const stack: Frame[] = [];
-  const seen = new Map<object, Set<object>>();
-  const enqueue = (target: object, source: object): void => {
-    let targets = seen.get(source);
-    if (targets === undefined) {
-      targets = new Set();
-      seen.set(source, targets);
-    }
-    if (targets.has(target)) return;
-    targets.add(target);
-    stack.push({ target, source });
+  // Pairs, flat: a target, then the source it is merged with.
+  const stack: object[] = [];
+  const seen = new Map<unknown, unknown>();
+  const merge = (target: unknown, source: unknown): boolean => {
+    if (Object.is(target, source)) return true;
+    if (!areAlike(target, source)) return false;
+    if (seen.has(target)) return sameData(seen.get(target), source);
+    seen.set(target, source);
+    stack.push(target as object, source as object);
+    return true;
   };
 
-  enqueue(root, next);
-  for (let frame = stack.pop(); frame !== undefined; frame = stack.pop()) {
-    if (Array.isArray(frame.source)) mergeArray(frame.target, frame.source, spec, enqueue);
-    else mergeObject(frame.target, frame.source, spec, enqueue);
+  merge(root, next);
+  while (stack.length > 0) {
+    const source = stack.pop() as object;
+    const target = stack.pop() as object;
+    (Array.isArray(source) ? mergeArray : mergeObject)(target, source, spec, merge);
   }
 }
 
-function mergeObject(
-  target: object,
-  source: object,
-  spec: ReconcileSpec,
-  enqueue: (target: object, source: object) => void,
-): void {
+/**
+ * Has `target` take the data of `source` in place, now or later. False when it cannot (a value, another kind of
+ * container, or an object that takes different data in another place): the source itself is written then.
+ */
+type Merge = (target: unknown, source: unknown) => boolean;
+
+/** Whether two sources hold the same data. Iterative, and a pair that is being compared counts as equal (cycles). */
+function sameData(first: unknown, second: unknown): boolean {
+  const seen = new Map<unknown, unknown>();
+  const stack = [first, second];
+  while (stack.length > 0) {
+    const b = stack.pop();
+    const a = stack.pop();
+    if (Object.is(a, b) || seen.get(a) === b) continue;
+    if (!areAlike(a, b)) return false;
+    seen.set(a, b);
+    const keys = Object.keys(a as object);
+    if (keys.length !== Object.keys(b as object).length) return false;
+    for (const key of keys) {
+      if (!Object.hasOwn(b as object, key)) return false;
+      stack.push(Reflect.get(a as object, key), Reflect.get(b as object, key));
+    }
+  }
+  return true;
+}
+
+function mergeObject(target: object, source: object, spec: ReconcileSpec, merge: Merge): void {
   for (const key of Object.keys(source)) {
     if (isReservedKey(key)) continue;
     const value = unwrapValue(Reflect.get(source, key));
-    const had = Object.hasOwn(target, key);
-    const current: unknown = had ? Reflect.get(target, key) : undefined;
-    if (had && Object.is(current, value)) continue;
-    if (had && isWrappable(current) && isWrappable(value) && sameKind(current, value)) {
-      enqueue(current, value);
-      continue;
-    }
+    if (Object.hasOwn(target, key) && merge(Reflect.get(target, key), value)) continue;
     writeRaw(target, key, value);
   }
   if (spec.merge) return;
@@ -178,12 +189,7 @@ function mergeObject(
   }
 }
 
-function mergeArray(
-  target: object,
-  source: object,
-  spec: ReconcileSpec,
-  enqueue: (target: object, source: object) => void,
-): void {
+function mergeArray(target: object, source: object, spec: ReconcileSpec, merge: Merge): void {
   const list = target as unknown[];
   const incoming = source as unknown[];
   // Copy first: matching reads the old positions, while the writes below move items.
@@ -217,12 +223,7 @@ function mergeArray(
     }
     used[match] = 1;
     const previous = original[match];
-    if (isWrappable(previous) && isWrappable(item) && sameKind(previous, item)) {
-      if (previous !== item) enqueue(previous, item);
-      values.push(previous);
-    } else {
-      values.push(item);
-    }
+    values.push(merge(previous, item) ? previous : item);
   }
   if (spec.merge) {
     for (let index = 0; index < original.length; index += 1) {

@@ -288,7 +288,8 @@ export function mergeProps(...sources: readonly MergeSource[]): object {
   let dynamic = false;
   for (const source of sources) {
     if (isEmptySource(source)) continue;
-    if (typeof source === "function") {
+    // A live view (the props of a component that got a spread) changes its keys like a function source does.
+    if (typeof source === "function" || DYNAMIC_PROPS.has(source as object)) {
       dynamic = true;
     } else if (typeof source !== "object") {
       throw new TypeError(

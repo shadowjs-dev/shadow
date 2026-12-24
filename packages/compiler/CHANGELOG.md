@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.4.0
+
+### Security
+
+- A literal URL with spaces between `data:` and `text/html` is no longer written into the markup unchecked (`[CMP-AUD-08]`).
+
+### Fixed
+
+- A returned condition (`return props.open ? <A /> : <B />`, `return x && <A />`) becomes a derived value of the component instead of a plain function. Whoever inserted the function made the branch, outside the context providers above the component (`[WEB-LIVE-01]`, `[WEB-LIVE-02]`).
+- A destructured prop or a derived constant that is the whole condition (`v ? <A /> : <B />`, `v && <A />`) or the whole value of another constant is reactive (`[DRV-20]`).
+- A default value in a props pattern can read the props before it and the derived constants of the component; it received the accessor function (`[DRV-21]`).
+- `({ n }) => n > 0 ? <A /> : <B />` compiles. It was refused with `PARSE_ERROR` (`[DRV-22]`).
+- Derived constants are read correctly in the fields, computed keys and `extends` of a class, and a class expression's own name hides them (`[DRV-23]`, `[DRV-24]`).
+- A module may use the names `_$v`, `_$props` and `_$derived` (`[DRV-25]`).
+- A component declared inside a derived constant or a default is compiled like any other (`[DRV-26]`).
+- `<select defaultValue>` marks its value as an initial one, so the user's pick is kept when the options change (`[CMP-AUD-06]`).
+- A `children` attribute on an element is refused on the server target as it is for the browser (`[CMP-AUD-07]`).
+
+### Changed
+
+- The native and wasm compilers write the template into one buffer, borrow names from the source and parse every pass into the same arena: 23% fewer CPU instructions on a module of fifty components (11% fewer for the server target) and 28% less memory for one of a thousand. The output changes only where a fix in this list says so.
+
 ## 1.3.0
 
 ### Fixed

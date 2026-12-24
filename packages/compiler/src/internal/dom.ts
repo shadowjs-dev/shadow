@@ -770,10 +770,11 @@ function genExprAttr(
     return;
   }
   if (assignsProperty(el, name)) {
-    // A select's value may be an array (`multiple`): a helper selects the options it lists.
+    // A select's value may be an array (`multiple`): a helper selects the options it lists. A `defaultValue` is only
+    // where it starts: the third argument lets the user's pick outlive a change of the options.
     const assignment =
       (name === "value" || name === "defaultValue") && el.tag === "select"
-        ? `${reg.helper("setSelectValue")}(${v}, ${text});`
+        ? `${reg.helper("setSelectValue")}(${v}, ${text}${name === "value" ? "" : ", true"});`
         : name === "value"
           ? `${v}.value = (${text}) ?? "";`
           : `${v}.${name} = ${text};`;

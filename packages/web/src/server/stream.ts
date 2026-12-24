@@ -5,6 +5,7 @@ import {
   type ResourceTrackOptions,
   untrack,
 } from "@shadow-js/core";
+import { codeLoads } from "../control-flow/lazy";
 import { attachRootErrors, type RootErrorOptions } from "../control-flow/root-errors";
 import { runWithServerHead, type ServerHead } from "../head/server-head";
 import { createRootScope, resourceKey, withScope } from "../internal/hydration-scope";
@@ -82,6 +83,11 @@ const DEFAULT_TIMEOUT_MS = 30_000;
  * values the one before resolved, so a chain of held resources is bounded like a boundary waterfall.
  */
 const MAX_SHELL_PASSES = 10;
+/**
+ * The most rounds in a row in which only failures arrive. A failed fetch is not waited for again, so this many need a
+ * page that starts new failing fetches each time a boundary is rendered.
+ */
+const MAX_FAILED_ROUNDS = 1000;
 
 /**
  * One render of the shell: its markup, the boundaries still pending in it, the keys it asked for and the
@@ -96,6 +102,8 @@ interface ShellPass {
   readonly held: Array<{ readonly key: string; readonly entry: Promise<void> }>;
   /** The fetches this render started that the stream is still waiting for. */
   readonly inFlight: Set<Promise<void>>;
+  /** Boundaries whose content failed since the last round (see {@link StreamSink.fail}). */
+  readonly failed: StreamBoundary[];
   readonly caught: unknown[];
   readonly uncaught: unknown[];
   answered: boolean;
@@ -189,6 +197,10 @@ export function renderToStream(
       const settled = new Map<string, unknown>();
       // The fetch each key was last started with: a render that finds it unsettled joins it (ResourceCache.pending).
       const fetching = new Map<string, Promise<unknown>>();
+      // Fetches that were rejected: a render that joins one has nothing more to wait for.
+      const rejected = new WeakSet<Promise<unknown>>();
+      // The keys whose value is code, not data.
+      const codeKeys = new Set<string>();
       const push = (text: string): void => {
         if (signal?.aborted) throw signal.reason;
         if (!canceled) controller.enqueue(encoder.encode(text));
@@ -202,6 +214,7 @@ export function renderToStream(
           requested: new Set<string>(),
           held: [],
           inFlight: new Set<Promise<void>>(),
+          failed: [],
           caught: [],
           uncaught: [],
           answered: false,
@@ -216,12 +229,16 @@ export function renderToStream(
           },
           read: (key) => (settled.has(key) ? { value: settled.get(key) } : undefined),
           track: (key, promise, trackOptions?: ResourceTrackOptions) => {
+            if (rejected.has(promise)) return;
             fetching.set(key, promise);
+            if (codeLoads.has(promise)) codeKeys.add(key);
             const entry = promise.then(
               (value) => {
                 settled.set(key, value);
               },
-              () => undefined,
+              () => {
+                rejected.add(promise);
+              },
             );
             pass.inFlight.add(entry);
             void entry.finally(() => pass.inFlight.delete(entry));
@@ -232,6 +249,9 @@ export function renderToStream(
         const sink: StreamSink = {
           defer: (boundary: StreamBoundary) => {
             pass.boundaries.push(boundary);
+          },
+          fail: (boundary: StreamBoundary) => {
+            pass.failed.push(boundary);
           },
         };
         // Errors of a pass that is not the answer are held back: the answering pass reports them, once.
@@ -334,9 +354,9 @@ export function renderToStream(
             : answer.html,
         );
 
-        const failRemaining = (): void => {
-          // Nothing can make progress (failed resources): leave the fallbacks for the client.
-          for (const boundary of answer.boundaries.splice(0)) {
+        // Nothing can make progress there (a failed resource or render): the fallbacks are left for the client.
+        const giveUp = (boundaries: StreamBoundary[]): void => {
+          for (const boundary of boundaries.splice(0)) {
             push(
               `<template id="s:${boundary.id}"></template>` +
                 script(`$S(${JSON.stringify(boundary.id)},1)`, options.nonce),
@@ -346,7 +366,7 @@ export function renderToStream(
         let strikes = 0;
         while (answer.boundaries.length > 0) {
           if (answer.inFlight.size === 0) {
-            failRemaining();
+            giveUp(answer.boundaries);
             break;
           }
           const settledBefore = settled.size;
@@ -356,6 +376,10 @@ export function renderToStream(
           let emitted = false;
           for (const boundary of current) {
             const html = boundary.rebuild();
+            if (answer.failed.length > 0) {
+              giveUp(answer.failed);
+              emitted = true;
+            }
             if (html === null) continue;
             emitted = true;
             push(
@@ -365,12 +389,12 @@ export function renderToStream(
           }
           // Rounds that settle nothing new and emit nothing (only rejections) are bounded.
           strikes = settled.size === settledBefore && !emitted ? strikes + 1 : 0;
-          if (answer.boundaries.length > 0 && strikes >= 2) failRemaining();
+          if (strikes >= MAX_FAILED_ROUNDS) giveUp(answer.boundaries);
         }
 
         const data: Record<string, unknown> = {};
         for (const key of answer.requested) {
-          if (!settled.has(key)) continue;
+          if (!settled.has(key) || codeKeys.has(key)) continue;
           Object.defineProperty(data, key, {
             value: settled.get(key),
             enumerable: true,
